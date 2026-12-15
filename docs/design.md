@@ -44,8 +44,9 @@
 
 | 子命令 | 运行位置 | API Key | 职责与产出 |
 | :--- | :--- | :--- | :--- |
-| `vodmark extract <video>` | 边缘/录播机（不可信节点） | **无需**（0 Token） | FFmpeg 跳帧 + 本地时钟 OCR 聚类 + 二分精修 + 裁剪拼接 HUD；输出标准 `segments.json` 与压缩后的纵向拼接 JPEG（`< 100 KB`） |
-| `vodmark identify` | 总控/云端/T630（持密钥节点） | OpenAI 兼容 / KeyGW | 支持 `<hud_image> --games N` 独立识别，或 `--probe segments.json` 自动读取拼图路径与局数并将 `champion` / `champion_en` / `vlm_tokens` 回填进 JSON；支持 `--format json\|bilibili` |
+| `vodmark serve` | 同机 Sidecar 容器（`./rec:/rec:ro`） | **无需**（0 Token） | 常驻预热 RapidOCR，暴露 `GET /health` 与 `POST /v1/extract`，限并发、受全局超时预算约束，直接返回 `segments` + `hud_strip_segment_indices` + `hud_jpeg_base64` |
+| `vodmark extract <video>` | 边缘/录播机（不可信节点） | **无需**（0 Token） | FFmpeg 跳帧（支持 `--game` / `--workers` / `--timeout`）+ 本地时钟 OCR 聚类 + 二分精修 + 校验后裁剪拼接 HUD；输出标准 `segments.json` 与压缩后的纵向拼接 JPEG（`< 100 KB`） |
+| `vodmark identify` | 总控/云端/T630（持密钥节点） | OpenAI 兼容 / KeyGW | 支持 `<hud_image> --games N` 独立识别，或 `--probe segments.json` 自动读取拼图路径并按 `hud_strip_segment_indices` 映射回填 `champion` / `champion_en` / `vlm_tokens`；支持 `--format json\|bilibili` |
 | `vodmark analyze <video\|bvid>` | 个人本机 | 仅 `--vlm` 时需要 | 一站式分析（向后兼容） |
 
 ### 3.1 `segments.json` 标准 Schema（`schema_version: "1.0"`）
@@ -63,6 +64,7 @@
   "vlm_tokens": null,
   "hud_image_path": "/path/to/out/hud.jpg",
   "hud_strips_count": 2,
+  "hud_strip_segment_indices": [1, 2],
   "segments": [
     {
       "index": 1,
@@ -72,6 +74,7 @@
       "detection_method": "clock_ocr",
       "champion": null,
       "champion_en": null,
+      "continues_from_prev_part": false,
       "continues_to_next_part": false,
       "sample_count": 16
     }
@@ -79,8 +82,21 @@
 }
 ```
 
-- 短片（`< min_duration_sec`）或空局（`segments: []`）时：`hud_image_path` 为 `null`、`hud_strips_count` 为 `0`；下游 `identify --probe` 自动跳过 VLM 调用（0 Token）。
+- `hud_strip_segment_indices` 显式声明纵向拼图自上而下第 `k` 条对应的 `segment.index`（例如第 1 局抽帧失败只截到第 2 局时为 `[2]`），下游 VLM 回填时按此映射表对齐；旧版 JSON 无此字段时自动回退按 `segment.index` 匹配。
+- `continues_from_prev_part` 标识该局是否为上一分 P 的跨 P 续局（时钟反推 `< 0` 或首帧即已在局内）。
+- 短片（`< min_duration_sec`）或空局（`segments: []`）时：`hud_image_path` 为 `null`、`hud_strips_count` 为 `0`、`hud_strip_segment_indices` 为 `[]`；下游 `identify --probe` 自动跳过 VLM 调用（0 Token）。
 - 若拼图文件被搬运到总控的其他路径，可通过 `vodmark identify /server/hud.jpg --probe /server/segments.json` 覆盖 JSON 中的 `hud_image_path`。
+
+### 3.2 Sidecar HTTP 协议与 Docker 部署
+
+`vodmark serve --host 127.0.0.1 --port 8090 --workers 2`（默认仅监听本机回环地址，可选 `--allowed-dir /rec` 限制允许读取的视频根目录）使用 Python 标准库 `ThreadingHTTPServer`，不引入重型 Web 框架：
+
+- `GET /health` → `200 OK` `{"status": "ok", "version": "0.1.0"}`
+- `POST /v1/extract`：
+  - 请求体 JSON：`{video_path, game="lol", min_duration_sec=600, coarse_step_sec=120, timeout_sec=45, max_hud_bytes=100000}`
+  - 响应体 JSON（`200 OK`）：包含 `schema_version`、`game`、`duration_sec`、`skipped`、`skip_reason`、`segments`、`hud_strip_segment_indices`、`hud_jpeg_base64`（纯 base64 JPEG 或 `null`）。
+  - 错误码：参数非法或路径越界 `400`、视频文件或路径不存在 `404`、服务停机中 `503`、内部超时或等待并发槽超时 `504`、其他异常 `500`。
+- 容器镜像通过仓库根目录 `Dockerfile` 构建（`python:3.12-slim` + `ffmpeg` + `uv sync --frozen --no-dev`，非 root 用户运行，推荐以 `./rec:/rec:ro` 只读挂载录播目录、`-p 127.0.0.1:8090:8090` 仅绑定本机或同机 Compose 仅内网互通不暴露公网，并配置 `--allowed-dir /rec` 与 `cpus` / `mem_limit`）。
 
 ---
 

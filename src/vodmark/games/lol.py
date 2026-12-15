@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import io
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from vodmark.models import GameSegment
+
+logger = logging.getLogger(__name__)
 
 # Normalized ROI boxes (left, top, right, bottom) for standard 16:9 League of Legends HUD.
 TOP_RIGHT_CLOCK_ROI = (0.90, 0.00, 1.00, 0.06)
@@ -45,17 +49,15 @@ def is_lol_hud_present(img: Image.Image) -> bool:
     crop = crop_normalized(img, BOTTOM_HP_BAR_ROI).convert("RGB")
     if crop.width > 120 or crop.height > 48:
         crop = crop.resize((110, 40), Image.Resampling.BILINEAR)
-    pixels = list(crop.getdata())
-    total = len(pixels)
+    arr = np.asarray(crop, dtype=np.int16)
+    total = arr.shape[0] * arr.shape[1]
     if total == 0:
         return False
-    green_px = 0
-    blue_px = 0
-    for r, g, b in pixels:
-        if g > 100 and (g - r) > 30 and (g - b) > 25:
-            green_px += 1
-        if b > 100 and (b - r) > 35 and g > 50:
-            blue_px += 1
+    r = arr[:, :, 0]
+    g = arr[:, :, 1]
+    b = arr[:, :, 2]
+    green_px = int(np.count_nonzero((g > 100) & ((g - r) > 30) & ((g - b) > 25)))
+    blue_px = int(np.count_nonzero((b > 100) & ((b - r) > 35) & (g > 50)))
     gr = green_px / total
     br = blue_px / total
     return gr > 0.015 or (gr > 0.008 and br > 0.01)
@@ -92,7 +94,9 @@ def cluster_clock_observations(
 
     for idx, (starts, ts_list) in enumerate(valid, start=1):
         sorted_starts = sorted(starts)
-        median_start = max(0, sorted_starts[len(sorted_starts) // 2])
+        raw_median = sorted_starts[len(sorted_starts) // 2]
+        continues_from_prev = raw_median < 0 or (min(ts_list) == 0 and raw_median <= 15)
+        median_start = max(0, raw_median)
         last_ts = max(ts_list)
         continues = video_duration_sec is not None and (video_duration_sec - last_ts) <= 90
         segments.append(
@@ -102,6 +106,7 @@ def cluster_clock_observations(
                 end_sec=last_ts,
                 confidence=min(1.0, 0.7 + 0.02 * len(ts_list)),
                 detection_method="clock_ocr",
+                continues_from_prev_part=continues_from_prev,
                 continues_to_next_part=continues,
                 sample_count=len(ts_list),
             )
@@ -142,6 +147,7 @@ def segment_hud_observations(
 
     segments: list[GameSegment] = []
     for idx, (s, e, cnt) in enumerate(raw, start=1):
+        continues_from_prev = s == 0
         continues = video_duration_sec is not None and (video_duration_sec - e) <= 30
         segments.append(
             GameSegment(
@@ -150,6 +156,7 @@ def segment_hud_observations(
                 end_sec=e,
                 confidence=0.85,
                 detection_method="hud_heuristic",
+                continues_from_prev_part=continues_from_prev,
                 continues_to_next_part=continues,
                 sample_count=cnt,
             )
@@ -210,5 +217,13 @@ def save_compact_hud_jpeg(
         current = current.resize((next_w, next_h), Image.Resampling.LANCZOS)
 
     assert best_data is not None
+    if len(best_data) > max_bytes:
+        logger.warning(
+            "Compact HUD JPEG exceeded max_bytes budget (%d > %d bytes) at min_width=%d; saving best effort to %s",
+            len(best_data),
+            max_bytes,
+            min_width,
+            path,
+        )
     path.write_bytes(best_data)
     return len(best_data)

@@ -14,7 +14,9 @@
    - Stacks all detected matches into **one single JPEG** (< 100 KB) and calls any OpenAI-compatible VLM endpoint once.
 3. **Production-Safe Defaults**
    - Skips short clips (`< 600s` by default, configurable via `--min-duration`).
-   - All `ffmpeg` subprocesses enforce `-nostdin`, `stdin=DEVNULL`, and hard `max_timeout`.
+   - All `ffmpeg` / `ffprobe` subprocesses run in isolated process groups (`start_new_session=True`), enforce `-nostdin` and `stdin=DEVNULL`, and kill the entire process group on timeout.
+   - Global extraction timeout budget (`--timeout`, default `45s`) with consecutive-failure circuit breaking.
+   - Limits ONNX Runtime threads and protects OCR calls with a lock for safe reuse in Sidecar mode.
 
 ## Quick Start
 
@@ -23,14 +25,34 @@
 uv sync --python 3.12 --extra dev
 ```
 
-### Two-Stage Workflow (Recommended for Edge / Lubic-Agent + Control Plane)
+### Co-Located Sidecar HTTP Service (Recommended for Lubic-Agent)
+
+Run `vodmark serve` to keep RapidOCR warm in memory and expose a lightweight stdlib HTTP API:
+
+```bash
+uv run vodmark serve --host 127.0.0.1 --port 8090 --workers 2 --max-concurrency 2 --allowed-dir /rec
+```
+
+Endpoints:
+- `GET /health` → `200 OK` `{"status": "ok", "version": "0.1.0"}`
+- `POST /v1/extract` → accepts `{video_path, game="lol", min_duration_sec=600, coarse_step_sec=120, timeout_sec=45, max_hud_bytes=100000}` and returns `schema_version`, `game`, `duration_sec`, `skipped`, `skip_reason`, `segments`, `hud_strip_segment_indices`, and `hud_jpeg_base64`.
+
+Docker deployment (bind loopback only, or communicate over an internal Compose network without exposing port 8090 publicly; pass `--allowed-dir /rec` to restrict readable video paths):
+
+```bash
+docker build -t vodmark:latest .
+docker run --rm -p 127.0.0.1:8090:8090 -v ./rec:/rec:ro --cpus=1.0 --memory=512m \
+  vodmark:latest vodmark serve --host 0.0.0.0 --port 8090 --workers 2 --allowed-dir /rec
+```
+
+### Two-Stage CLI Workflow (Keyless Edge + Centralized VLM)
 
 Split keyless local extraction (`extract`) from centralized keyed VLM recognition (`identify`):
 
 ```bash
 # Stage 1 (Edge node, 0 tokens, NO API key needed):
 # Produces out/segments.json and a compact stacked out/hud.jpg (< 100 KB)
-uv run vodmark extract /path/to/recording.mp4 --out-dir ./out --step 60
+uv run vodmark extract /path/to/recording.mp4 --out-dir ./out --game lol --step 60 --workers 2 --timeout 45
 
 # Stage 2 (Control plane / server with VLM credentials):
 # Option A: Backfill champions into segments.json and render Bilibili jump timestamps

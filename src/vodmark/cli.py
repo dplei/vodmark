@@ -12,9 +12,20 @@ from vodmark.formatter import (
     format_identify_json,
     format_json,
 )
-from vodmark.models import AnalysisResult, PipelineConfig
+from vodmark.models import (
+    SUPPORTED_GAMES,
+    AnalysisResult,
+    ExtractionTimeoutError,
+    PipelineConfig,
+    validate_game,
+)
+from vodmark.server import run_server
 from vodmark.sources.bilibili import analyze_bilibili_videoshot
-from vodmark.sources.local import analyze_local_video, extract_local_video
+from vodmark.sources.local import (
+    analyze_local_video,
+    extract_local_video,
+    validate_pipeline_config,
+)
 from vodmark.vlm import VLMConfig, identify_hud_image, identify_probe_result
 
 _BVID_RE = re.compile(r"^BV[0-9A-Za-z]{10}$")
@@ -52,6 +63,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=60,
         help="Coarse seek interval in seconds for local videos (default: 60).",
+    )
+    p_analyze.add_argument(
+        "--game",
+        default="lol",
+        help=f"Target game ({', '.join(SUPPORTED_GAMES)}; default: lol).",
+    )
+    p_analyze.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        help="Parallel ffmpeg worker count for local coarse scan (default: 2).",
+    )
+    p_analyze.add_argument(
+        "--timeout",
+        type=float,
+        default=45.0,
+        help="Global extraction timeout budget in seconds (default: 45.0; <=0 disables).",
     )
     p_analyze.add_argument(
         "--vlm",
@@ -107,6 +135,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target maximum size in bytes for stacked HUD JPEG (default: 100000).",
     )
     p_extract.add_argument(
+        "--game",
+        default="lol",
+        help=f"Target game ({', '.join(SUPPORTED_GAMES)}; default: lol).",
+    )
+    p_extract.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        help="Parallel ffmpeg worker count for coarse scan (default: 2).",
+    )
+    p_extract.add_argument(
+        "--timeout",
+        type=float,
+        default=45.0,
+        help="Global extraction timeout budget in seconds (default: 45.0; <=0 disables).",
+    )
+    p_extract.add_argument(
         "--frame-timeout",
         type=float,
         default=10.0,
@@ -153,16 +198,46 @@ def build_parser() -> argparse.ArgumentParser:
         default="json",
         help="Output format (default: json).",
     )
+
+    # 4) Co-located Sidecar HTTP server
+    p_serve = sub.add_parser(
+        "serve",
+        help="Run the local Sidecar HTTP service (GET /health, POST /v1/extract).",
+    )
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_serve.add_argument("--port", type=int, default=8090, help="Bind port (default: 8090).")
+    p_serve.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        help="Parallel ffmpeg worker count per extraction (default: 2).",
+    )
+    p_serve.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=2,
+        help="Maximum concurrent /v1/extract requests (default: 2).",
+    )
+    p_serve.add_argument(
+        "--allowed-dir",
+        default=None,
+        help="Optional root directory restricting readable video_path values.",
+    )
     return parser
 
 
 def _handle_analyze(args: argparse.Namespace) -> int:
+    validate_game(args.game)
     cfg = PipelineConfig(
+        game=args.game,
         min_duration_sec=args.min_duration,
         coarse_step_sec=args.step,
+        max_workers=args.workers,
+        total_timeout_sec=args.timeout,
         enable_vlm=args.vlm,
         save_hud_path=args.save_hud,
     )
+    validate_pipeline_config(cfg)
     bvid = _extract_bvid(args.target)
     if bvid:
         if args.vlm:
@@ -183,13 +258,18 @@ def _handle_analyze(args: argparse.Namespace) -> int:
 
 
 def _handle_extract(args: argparse.Namespace) -> int:
+    validate_game(args.game)
     cfg = PipelineConfig(
+        game=args.game,
         min_duration_sec=args.min_duration,
         coarse_step_sec=args.step,
+        max_workers=args.workers,
         frame_timeout_sec=args.frame_timeout,
+        total_timeout_sec=args.timeout,
         max_hud_bytes=args.max_hud_bytes,
         enable_vlm=False,
     )
+    validate_pipeline_config(cfg)
     result = extract_local_video(
         args.video,
         config=cfg,
@@ -199,6 +279,16 @@ def _handle_extract(args: argparse.Namespace) -> int:
     )
     print(format_json(result))
     return 0
+
+
+def _handle_serve(args: argparse.Namespace) -> int:
+    return run_server(
+        host=args.host,
+        port=args.port,
+        workers=args.workers,
+        max_concurrency=args.max_concurrency,
+        allowed_dir=args.allowed_dir,
+    )
 
 
 def _handle_identify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -220,13 +310,14 @@ def _handle_identify(args: argparse.Namespace, parser: argparse.ArgumentParser) 
                     candidate = probe_path.parent / raw_hud
                     if candidate.is_file():
                         hud_override = str(candidate)
-            vlm_cfg = VLMConfig.from_env(model_override=args.vlm_model)
-            vlm_cfg.timeout_sec = args.vlm_timeout
-            probe = identify_probe_result(
-                probe,
-                config=vlm_cfg,
-                hud_image_override=hud_override,
-            )
+            if hud_override or probe.hud_image_path or probe.hud_strips_count != 0:
+                vlm_cfg = VLMConfig.from_env(model_override=args.vlm_model)
+                vlm_cfg.timeout_sec = args.vlm_timeout
+                probe = identify_probe_result(
+                    probe,
+                    config=vlm_cfg,
+                    hud_image_override=hud_override,
+                )
 
         json_text = format_json(probe)
         if args.out:
@@ -271,13 +362,24 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "analyze":
-        return _handle_analyze(args)
-    if args.command == "extract":
-        return _handle_extract(args)
-    if args.command == "identify":
-        return _handle_identify(args, parser)
-    return 1
+    try:
+        if args.command == "analyze":
+            return _handle_analyze(args)
+        if args.command == "extract":
+            return _handle_extract(args)
+        if args.command == "identify":
+            return _handle_identify(args, parser)
+        if args.command == "serve":
+            return _handle_serve(args)
+        return 1
+    except ExtractionTimeoutError as exc:
+        print(f"vodmark: error: {exc}", file=sys.stderr)
+        return 124
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        print(f"vodmark: error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

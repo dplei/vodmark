@@ -136,43 +136,77 @@ def test_ffmpeg_and_ffprobe_enforce_safe_subprocess_flags(
 ) -> None:
     calls: list[dict[str, Any]] = []
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append({"cmd": cmd, "kwargs": kwargs})
-        if "ffprobe" in cmd[0]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="1800.5\n", stderr="")
-        # ffmpeg: create output file
-        Path(cmd[-1]).write_bytes(b"fake-jpg")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    class FakePopen:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            self.cmd = cmd
+            self.kwargs = kwargs
+            self.pid = 4242
+            self.returncode = 0
+            calls.append({"cmd": cmd, "kwargs": kwargs, "timeouts": []})
+
+        def communicate(self, timeout: float | None = None) -> tuple[str | None, str | None]:
+            calls[-1]["timeouts"].append(timeout)
+            if "ffprobe" in self.cmd[0]:
+                return "1800.5\n", ""
+            Path(self.cmd[-1]).write_bytes(b"fake-jpg")
+            return None, None
+
+        def kill(self) -> None:
+            pass
 
     monkeypatch.setattr("vodmark.ffmpeg._require_binary", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr("vodmark.ffmpeg.subprocess.run", fake_run)
+    monkeypatch.setattr("vodmark.ffmpeg.subprocess.Popen", FakePopen)
 
     dur = probe_duration(tmp_path / "v.mp4", timeout_sec=7.5)
     assert dur == 1800
     assert calls[0]["kwargs"]["stdin"] is subprocess.DEVNULL
-    assert calls[0]["kwargs"]["timeout"] == 7.5
+    assert calls[0]["kwargs"]["start_new_session"] is True
+    assert calls[0]["timeouts"] == [7.5]
 
     out_frame = tmp_path / "f.jpg"
     ok = extract_frame(tmp_path / "v.mp4", 120, out_frame, timeout_sec=6.0)
     assert ok is True
     assert "-nostdin" in calls[1]["cmd"]
     assert calls[1]["kwargs"]["stdin"] is subprocess.DEVNULL
-    assert calls[1]["kwargs"]["timeout"] == 6.0
+    assert calls[1]["kwargs"]["start_new_session"] is True
+    assert calls[1]["timeouts"] == [6.0]
 
 
 def test_ffmpeg_and_ffprobe_timeout_handling(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    def fake_timeout(*args: Any, **kwargs: Any) -> Any:
-        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+    killpg_calls: list[tuple[int, int]] = []
+
+    class FakeTimeoutPopen:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            self.cmd = cmd
+            self.pid = 5151
+            self.returncode = -9
+            self._timed_out = False
+
+        def communicate(self, timeout: float | None = None) -> tuple[str | None, str | None]:
+            if not self._timed_out:
+                self._timed_out = True
+                raise subprocess.TimeoutExpired(cmd=self.cmd, timeout=timeout or 0)
+            return "", ""
+
+        def kill(self) -> None:
+            pass
 
     monkeypatch.setattr("vodmark.ffmpeg._require_binary", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr("vodmark.ffmpeg.subprocess.run", fake_timeout)
+    monkeypatch.setattr("vodmark.ffmpeg.subprocess.Popen", FakeTimeoutPopen)
+    monkeypatch.setattr("vodmark.ffmpeg.os.getpgid", lambda pid: pid)
+    monkeypatch.setattr(
+        "vodmark.ffmpeg.os.killpg",
+        lambda pgid, sig: killpg_calls.append((pgid, int(sig))),
+    )
 
     with pytest.raises(RuntimeError, match="timed out"):
         probe_duration(tmp_path / "v.mp4", timeout_sec=3.0)
 
     assert extract_frame(tmp_path / "v.mp4", 60, tmp_path / "f.jpg", timeout_sec=3.0) is False
+    assert len(killpg_calls) == 2
+    assert all(pgid == 5151 for pgid, _ in killpg_calls)
 
 
 # ---------------------------------------------------------------------------

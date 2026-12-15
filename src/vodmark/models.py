@@ -5,6 +5,23 @@ from typing import Any
 
 
 SCHEMA_VERSION = "1.0"
+SUPPORTED_GAMES: tuple[str, ...] = ("lol",)
+
+
+class ExtractionTimeoutError(TimeoutError):
+    """Raised when local VOD extraction exceeds its total timeout budget."""
+
+
+class ExtractionCancelledError(RuntimeError):
+    """Raised when an extraction is cancelled (e.g. during server shutdown)."""
+
+
+def validate_game(game: str) -> str:
+    """Validate that the requested game is supported."""
+    if not isinstance(game, str) or game not in SUPPORTED_GAMES:
+        supported = ", ".join(SUPPORTED_GAMES)
+        raise ValueError(f"Unsupported game {game!r}. Supported games: {supported}")
+    return game
 
 
 @dataclass
@@ -18,6 +35,7 @@ class GameSegment:
     detection_method: str = "clock_ocr"
     champion: str | None = None
     champion_en: str | None = None
+    continues_from_prev_part: bool = False
     continues_to_next_part: bool = False
     sample_count: int = 0
 
@@ -35,6 +53,7 @@ class GameSegment:
             detection_method=str(data.get("detection_method", "clock_ocr")),
             champion=data.get("champion"),
             champion_en=data.get("champion_en"),
+            continues_from_prev_part=bool(data.get("continues_from_prev_part", False)),
             continues_to_next_part=bool(data.get("continues_to_next_part", False)),
             sample_count=int(data.get("sample_count", 0)),
         )
@@ -47,8 +66,9 @@ class PipelineConfig:
     game: str = "lol"
     min_duration_sec: int = 600
     coarse_step_sec: int = 60
-    max_workers: int = 6
+    max_workers: int = 2
     frame_timeout_sec: float = 10.0
+    total_timeout_sec: float = 45.0
     cluster_tolerance_sec: int = 15
     min_cluster_samples: int = 2
     gap_merge_sec: int = 48
@@ -73,6 +93,7 @@ class AnalysisResult:
     vlm_tokens: dict[str, int] | None = None
     hud_image_path: str | None = None
     hud_strips_count: int = 0
+    hud_strip_segment_indices: list[int] = field(default_factory=list)
     segments: list[GameSegment] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -87,6 +108,7 @@ class AnalysisResult:
             if isinstance(raw_tokens, dict)
             else None
         )
+        raw_indices = data.get("hud_strip_segment_indices") or []
         return cls(
             source=str(data["source"]),
             source_type=str(data.get("source_type", "local")),
@@ -99,5 +121,6 @@ class AnalysisResult:
             vlm_tokens=vlm_tokens,
             hud_image_path=data.get("hud_image_path"),
             hud_strips_count=int(data.get("hud_strips_count", 0)),
+            hud_strip_segment_indices=[int(i) for i in raw_indices],
             segments=[GameSegment.from_dict(item) for item in raw_segments],
         )

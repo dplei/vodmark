@@ -4,7 +4,6 @@ import base64
 import io
 import json
 import os
-import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -12,7 +11,9 @@ from pathlib import Path
 
 from PIL import Image
 
-from vodmark.models import AnalysisResult
+from vodmark.models import AnalysisResult, GameSegment
+
+_JPEG_MAGIC = b"\xff\xd8\xff"
 
 
 @dataclass
@@ -57,7 +58,10 @@ class ChampionGuess:
     champion_en: str | None
 
 
-def _encode_jpeg_data_url(image: Image.Image, quality: int = 85) -> str:
+def _encode_jpeg_data_url(image: Image.Image | bytes, quality: int = 85) -> str:
+    if isinstance(image, (bytes, bytearray)):
+        b64 = base64.b64encode(bytes(image)).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}"
     buf = io.BytesIO()
     image.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -65,19 +69,57 @@ def _encode_jpeg_data_url(image: Image.Image, quality: int = 85) -> str:
 
 
 def _extract_json_payload(text: str) -> dict:
-    cleaned = text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
-    if fence:
-        cleaned = fence.group(1)
+    """Extract a JSON object from VLM response text using non-greedy raw_decode scanning."""
+    decoder = json.JSONDecoder()
+    first_dict: dict | None = None
+    pos = 0
+    length = len(text)
+    while pos < length:
+        brace_idx = text.find("{", pos)
+        if brace_idx == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, brace_idx)
+        except json.JSONDecodeError:
+            pos = brace_idx + 1
+            continue
+        if isinstance(obj, dict):
+            if "games" in obj:
+                return obj
+            if first_dict is None:
+                first_dict = obj
+        pos = end_idx
+
+    if first_dict is not None:
+        return first_dict
+    raise RuntimeError(f"Failed to parse JSON payload from VLM response: {text[:200]!r}")
+
+
+def backfill_champions(
+    segments: list[GameSegment],
+    guesses: list[ChampionGuess],
+    hud_strip_segment_indices: list[int] | None = None,
+) -> None:
+    """Backfill champion names onto segments using hud_strip_segment_indices when available."""
+    seg_by_idx = {seg.index: seg for seg in segments}
+    if hud_strip_segment_indices:
+        for guess in guesses:
+            if 1 <= guess.index <= len(hud_strip_segment_indices):
+                target_seg_idx = hud_strip_segment_indices[guess.index - 1]
+                target = seg_by_idx.get(target_seg_idx)
+                if target is not None:
+                    target.champion = guess.champion_zh
+                    target.champion_en = guess.champion_en
     else:
-        brace = re.search(r"(\{.*\})", cleaned, re.DOTALL)
-        if brace:
-            cleaned = brace.group(1)
-    return json.loads(cleaned)
+        for guess in guesses:
+            target = seg_by_idx.get(guess.index)
+            if target is not None:
+                target.champion = guess.champion_zh
+                target.champion_en = guess.champion_en
 
 
 def identify_lol_champions(
-    stacked_hud: Image.Image,
+    stacked_hud: Image.Image | bytes,
     game_count: int,
     config: VLMConfig,
 ) -> tuple[list[ChampionGuess], dict[str, int]]:
@@ -120,18 +162,45 @@ def identify_lol_champions(
     )
     try:
         with urllib.request.urlopen(req, timeout=config.timeout_sec) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+            raw_body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
         raise RuntimeError(f"VLM HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"VLM request failed: {exc}") from exc
 
-    content = body["choices"][0]["message"]["content"]
+    try:
+        body = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"VLM returned invalid JSON response: {exc}") from exc
+
+    if not isinstance(body, dict):
+        raise RuntimeError("VLM response body is not a JSON object.")
+
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError("VLM response missing or empty 'choices'.")
+
+    first_choice = choices[0]
+    message = first_choice.get("message") if isinstance(first_choice, dict) else None
+    if not isinstance(message, dict) or message.get("content") is None:
+        raise RuntimeError("VLM response missing 'message.content'.")
+
+    content = message["content"]
     if isinstance(content, list):
         content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    if not str(content).strip():
+        raise RuntimeError("VLM response returned empty 'message.content'.")
+
     parsed = _extract_json_payload(str(content))
+    raw_games = parsed.get("games")
+    if not isinstance(raw_games, list):
+        raise RuntimeError("VLM JSON payload missing 'games' list.")
 
     guesses: list[ChampionGuess] = []
-    for item in parsed.get("games", []):
+    for item in raw_games:
+        if not isinstance(item, dict) or "index" not in item:
+            continue
         guesses.append(
             ChampionGuess(
                 index=int(item["index"]),
@@ -154,13 +223,16 @@ def identify_hud_image(
     game_count: int,
     config: VLMConfig,
 ) -> tuple[list[ChampionGuess], dict[str, int]]:
-    """Load a stacked HUD JPEG from disk and identify champions in one VLM call."""
+    """Load a stacked HUD image from disk and identify champions in one VLM call."""
     if game_count <= 0:
         raise ValueError(f"game_count must be >= 1, got {game_count}")
     path = Path(hud_image_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"HUD image not found: {path}")
-    with Image.open(path) as img:
+    raw_bytes = path.read_bytes()
+    if raw_bytes.startswith(_JPEG_MAGIC):
+        return identify_lol_champions(raw_bytes, game_count, config)
+    with Image.open(io.BytesIO(raw_bytes)) as img:
         return identify_lol_champions(img.convert("RGB"), game_count, config)
 
 
@@ -176,16 +248,20 @@ def identify_probe_result(
 
     raw_hud_path = hud_image_override or probe.hud_image_path
     if not raw_hud_path:
+        if probe.hud_strips_count == 0:
+            return probe
         raise ValueError(
             "Probe JSON does not specify 'hud_image_path' and no HUD image path was provided."
         )
 
-    game_count = probe.hud_strips_count if probe.hud_strips_count > 0 else len(probe.segments)
+    if probe.hud_strip_segment_indices:
+        game_count = len(probe.hud_strip_segment_indices)
+    elif probe.hud_strips_count > 0:
+        game_count = probe.hud_strips_count
+    else:
+        game_count = len(probe.segments)
+
     guesses, tokens = identify_hud_image(raw_hud_path, game_count, config)
-    by_idx = {g.index: g for g in guesses}
-    for seg in probe.segments:
-        if seg.index in by_idx:
-            seg.champion = by_idx[seg.index].champion_zh
-            seg.champion_en = by_idx[seg.index].champion_en
+    backfill_champions(probe.segments, guesses, probe.hud_strip_segment_indices)
     probe.vlm_tokens = tokens
     return probe

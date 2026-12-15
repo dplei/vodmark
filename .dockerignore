@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+tests
+docs
+*.mp4
+*.flv
+*.mkv
+*.ts
+*.jpg
+*.jpeg
+*.png
