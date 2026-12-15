@@ -31,9 +31,10 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          python-version: "3.12"
       - name: 安装依赖并运行测试
         run: |
-          uv sync --frozen
+          uv sync --frozen --extra dev
           uv run pytest -v
 
   build:
