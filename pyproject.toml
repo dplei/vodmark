@@ -1,0 +1,28 @@
+[project]
+name = "vodmark"
+version = "0.1.0"
+description = "Fast, low-token chapter and game-state marker for gaming VODs (starting with League of Legends)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10.0.0",
+    "rapidocr-onnxruntime>=1.3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+vodmark = "vodmark.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vodmark"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,132 @@
+# vodmark 架构设计文档
+
+## 1. 目标与原则
+
+`vodmark` 是一个独立的录播章节与对局元信息识别工具，首批面向英雄联盟（LOL）直播录播，解决两个核心问题：
+
+1. **对局边界定位（`start`–`end`）**：自动找出 1 小时级录播中的每一局起止时间，输出结构化 JSON 与 B 站简介空降时间戳。
+2. **英雄识别（可选）**：识别每一局主播使用的英雄名称，丰富章节信息。
+
+设计约束：
+- **极快、极省 Token**：边界定位 **0 Token**（纯本地 3–10 秒）；英雄识别将整期所有对局的底部 HUD 裁剪拼成 **1 张小图**，整期视频仅调 **1 次** 轻量多模态模型（~400 Token）。
+- **与录播系统解耦**：不耦合进 Lubic 核心代码，通过 CLI / HTTP 协议对接。
+- **不阻塞主链路、不误删原片、不撑爆磁盘**。
+
+---
+
+## 2. 识别管线
+
+### 2.1 前置过滤
+- 默认跳过短片（`min_duration_sec = 600`，即 10 分钟以下），直接返回 `skipped: true`。
+- 对跨 P 对局的尾巴短片（如 P2 仅 8 分钟收尾），起点和英雄已在上一个长分片末尾识别出，跳过短片不影响观众空降体验。
+
+### 2.2 本地 1080p 管线（推荐，高精度）
+1. **极速粗扫**：`ffmpeg -nostdin -ss <ts> -i <video> -frames:v 1` 并发跳读关键帧（步长 60–120s）。所有子进程强制 `stdin=DEVNULL` 与单次 `max_timeout`（防止 `SIGTTIN` 挂起或坏片卡死）。
+2. **时钟反推聚类（0 Token）**：
+   - 裁剪右上角游戏时钟区域（`x: 90%–100%, y: 0%–6%`），用本地轻量 OCR（`rapidocr-onnxruntime`）读取 `MM:SS`。
+   - 对每个命中点计算 `inferred_start = video_ts - game_clock_sec`。同一局内该值几乎为常数（实测 0 秒抖动），做 1D 聚类（容差 15s，最少 2 个采样点）即可准确得出局数与精确开局时间，并天然免疫中途切屏、阵亡灰屏或商城遮挡。
+   - 若某主播画面完全遮挡右上角时钟，自动回退至底部 HUD 绿/蓝血条像素启发式。
+3. **局部二分精修结束时间**：在每局最后一个命中点后的 `[last_ts, min(duration, last_ts + step)]` 区间内做 5–6 次二分 seek，将结束时间收敛到 ±1–2 秒。
+4. **HUD 裁剪拼图 + 单次 VLM（可选）**：
+   - 每局取中段干净帧，裁剪底部中央 HUD（`x: 28%–70%, y: 81%–100%`，包含头像 + 被动/Q/W/E/R 技能图标 + 召唤师技能）。
+   - 技能图标几乎不随皮肤变化，且极少被左下/右下摄像头遮挡。
+   - 将所有局的裁剪条纵向拼成 1 张 JPEG（< 100 KB），通过 OpenAI 兼容 `/chat/completions` 接口一次识别全部对局英雄。
+
+### 2.3 B 站雪碧图管线（存量老稿补标，免下载视频）
+- 调用 B 站公开 `videoshot` 接口拉取进度条预览雪碧图（1 小时仅 ~5 MB，`480×270`，每 6 秒 1 帧）。
+- `480×270` 分辨率下右上角时钟无法 OCR、英雄技能图标过糊易误判，但底部 HUD 血蓝条像素启发式可在 < 1 秒内以 ±6–12 秒精度完成 0 Token 对局分段。
+
+---
+
+## 3. 两段式 CLI 协议（无密钥采集 + 集中识别）
+
+为满足边缘录播节点（如 Lubic-Agent）**不存放任何 API Key**、原视频快速释放租约的安全要求，`vodmark` 提供两段式子命令，并保留一站式 `analyze`：
+
+| 子命令 | 运行位置 | API Key | 职责与产出 |
+| :--- | :--- | :--- | :--- |
+| `vodmark extract <video>` | 边缘/录播机（不可信节点） | **无需**（0 Token） | FFmpeg 跳帧 + 本地时钟 OCR 聚类 + 二分精修 + 裁剪拼接 HUD；输出标准 `segments.json` 与压缩后的纵向拼接 JPEG（`< 100 KB`） |
+| `vodmark identify` | 总控/云端/T630（持密钥节点） | OpenAI 兼容 / KeyGW | 支持 `<hud_image> --games N` 独立识别，或 `--probe segments.json` 自动读取拼图路径与局数并将 `champion` / `champion_en` / `vlm_tokens` 回填进 JSON；支持 `--format json\|bilibili` |
+| `vodmark analyze <video\|bvid>` | 个人本机 | 仅 `--vlm` 时需要 | 一站式分析（向后兼容） |
+
+### 3.1 `segments.json` 标准 Schema（`schema_version: "1.0"`）
+
+```json
+{
+  "schema_version": "1.0",
+  "source": "/path/to/recording.mp4",
+  "source_type": "local",
+  "duration_sec": 3600,
+  "game": "lol",
+  "skipped": false,
+  "skip_reason": null,
+  "elapsed_sec": 4.12,
+  "vlm_tokens": null,
+  "hud_image_path": "/path/to/out/hud.jpg",
+  "hud_strips_count": 2,
+  "segments": [
+    {
+      "index": 1,
+      "start_sec": 356,
+      "end_sec": 1284,
+      "confidence": 1.0,
+      "detection_method": "clock_ocr",
+      "champion": null,
+      "champion_en": null,
+      "continues_to_next_part": false,
+      "sample_count": 16
+    }
+  ]
+}
+```
+
+- 短片（`< min_duration_sec`）或空局（`segments: []`）时：`hud_image_path` 为 `null`、`hud_strips_count` 为 `0`；下游 `identify --probe` 自动跳过 VLM 调用（0 Token）。
+- 若拼图文件被搬运到总控的其他路径，可通过 `vodmark identify /server/hud.jpg --probe /server/segments.json` 覆盖 JSON 中的 `hud_image_path`。
+
+---
+
+## 4. 与 Lubic-Agent 的集成协议（删除前门控）
+
+为避免「先传 UPOS 再下载分析」的带宽浪费，未来接入录播机时采用**并行采集 + 删除前门控**：
+
+```text
+录播分片落盘
+ ├── 时长 < 10 分钟 ──▶ 直接走原链路（跳过 vodmark）
+ └── 时长 >= 10 分钟
+      ├──▶ [主链路] 立刻开始上传 UPOS（不阻塞）
+      └──▶ [旁路/Optional] 阶段1: `vodmark extract` 本地抽帧 + 0 Token 边界 + 裁剪拼图 (3–10s)
+                │
+                ├── 产出 segments.json + <100 KB 拼图后立刻释放本地文件租约
+                │   （阶段2 `vodmark identify` 上报总控 / VLM 重试与原视频生命周期完全解耦）
+                ▼
+           [删除前门控] 等待 UPOS 完成 AND (阶段1完成 OR 阶段1超时 Fail-Open)
+                │
+                ▼
+           向总控申请删除本地原视频
+```
+
+安全底线：
+- **Optional 开关**：未开启时零额外开销，完全走原有上传/删除链路。
+- **Fail-Open 硬超时**：阶段 1 设硬上限（如 45 秒），超时或报错直接终止子进程并放行删除，绝不因旁路异常导致录播机磁盘爆满。
+
+---
+
+## 5. LLM / VLM 部署架构原则
+
+`vodmark` 代码层仅依赖标准 OpenAI 兼容接口（依次读取 `VODMARK_VLM_*`、`OPENAI_*`、`T630_KEYGW_*`），不绑定特定厂商或部署位置：
+
+- **本地开发**：直接对接局域网 T630 KeyGW（OpenRouter 代理）。
+- **云端生产（禁止将 T630 KeyGW 直接暴露到公网）**：
+  - **模式 A（推荐，低延迟）**：分析服务部署在云主机（如腾讯云 NPM 反代 + Bearer Token 鉴权），配置独立、极低月预算封顶的 VLM Key（或国内直连多模态模型）。
+  - **模式 B（零云端密钥）**：云端仅收任务与几十 KB 拼图，T630 沿用「只出站不入站」原则定时拉取待识别任务、本地调 KeyGW 后回写结果。
+
+---
+
+## 6. 实测基准（BV1RaUFzcEsW P1，60:00，1080p）
+
+| 指标 | 雪碧图模式（`480×270`） | 本地 1080p 模式 |
+| :--- | :--- | :--- |
+| 数据量 | 5.4 MB（6 张雪碧图） | 本地磁盘（0 网络） |
+| 边界耗时 | ~0.44s | ~9.6s（60s 步长；120s 步长可降至 4s 内） |
+| 时钟 OCR 命中 | 0/60 | 47/47（100%，0 秒抖动） |
+| 识别区间 | `05:54–21:12`, `26:54–59:48` | `05:56–21:24`, `26:59–59:58` |
+| 英雄识别 | 不推荐（易误判） | 100% 清晰（两局均为岩雀·塔莉垭） |

@@ -1,0 +1,284 @@
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+from vodmark.formatter import (
+    format_bilibili_chapters,
+    format_identify_bilibili,
+    format_identify_json,
+    format_json,
+)
+from vodmark.models import AnalysisResult, PipelineConfig
+from vodmark.sources.bilibili import analyze_bilibili_videoshot
+from vodmark.sources.local import analyze_local_video, extract_local_video
+from vodmark.vlm import VLMConfig, identify_hud_image, identify_probe_result
+
+_BVID_RE = re.compile(r"^BV[0-9A-Za-z]{10}$")
+
+
+def _extract_bvid(target: str) -> str | None:
+    if _BVID_RE.match(target):
+        return target
+    m = re.search(r"(BV[0-9A-Za-z]{10})", target)
+    return m.group(1) if m and "bilibili.com" in target else None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vodmark",
+        description="Fast, low-token chapter & champion marker for gaming VODs.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # 1) One-shot analyze (backward-compatible)
+    p_analyze = sub.add_parser(
+        "analyze",
+        help="Analyze a local video file or Bilibili BV ID / URL.",
+    )
+    p_analyze.add_argument("target", help="Local video path, BV ID (e.g. BV1RaUFzcEsW), or Bilibili URL.")
+    p_analyze.add_argument("--part", type=int, default=1, help="Bilibili part number (default: 1).")
+    p_analyze.add_argument(
+        "--min-duration",
+        type=int,
+        default=600,
+        help="Skip videos shorter than this duration in seconds (default: 600).",
+    )
+    p_analyze.add_argument(
+        "--step",
+        type=int,
+        default=60,
+        help="Coarse seek interval in seconds for local videos (default: 60).",
+    )
+    p_analyze.add_argument(
+        "--vlm",
+        action="store_true",
+        help="Enable single-call OpenAI-compatible VLM champion recognition (local videos).",
+    )
+    p_analyze.add_argument("--vlm-model", default=None, help="Override VLM model slug.")
+    p_analyze.add_argument("--save-hud", default=None, help="Optional path to save stacked HUD JPEG.")
+    p_analyze.add_argument(
+        "--format",
+        choices=["json", "bilibili"],
+        default="json",
+        help="Output format (default: json).",
+    )
+
+    # 2) Stage-1 keyless local extraction (edge nodes / Lubic-Agent)
+    p_extract = sub.add_parser(
+        "extract",
+        help="Keyless, 0-token local extraction producing segments.json and a compact stacked HUD JPEG.",
+    )
+    p_extract.add_argument("video", help="Local video file path.")
+    p_extract.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output directory for segments.json and hud.jpg.",
+    )
+    p_extract.add_argument(
+        "--hud-out",
+        default=None,
+        help="Explicit path for stacked HUD JPEG (overrides <out-dir>/hud.jpg).",
+    )
+    p_extract.add_argument(
+        "--json-out",
+        default=None,
+        help="Explicit path for segments JSON (overrides <out-dir>/segments.json).",
+    )
+    p_extract.add_argument(
+        "--step",
+        type=int,
+        default=60,
+        help="Coarse seek interval in seconds (default: 60; 120 for faster scans).",
+    )
+    p_extract.add_argument(
+        "--min-duration",
+        type=int,
+        default=600,
+        help="Skip videos shorter than this duration in seconds (default: 600).",
+    )
+    p_extract.add_argument(
+        "--max-hud-bytes",
+        type=int,
+        default=100_000,
+        help="Target maximum size in bytes for stacked HUD JPEG (default: 100000).",
+    )
+    p_extract.add_argument(
+        "--frame-timeout",
+        type=float,
+        default=10.0,
+        help="Per-call ffmpeg/ffprobe timeout in seconds (default: 10.0).",
+    )
+
+    # 3) Stage-2 centralized/keyed VLM champion identification
+    p_identify = sub.add_parser(
+        "identify",
+        help="Identify champions from a stacked HUD image (or backfill an extracted segments.json).",
+    )
+    p_identify.add_argument(
+        "hud_image",
+        nargs="?",
+        default=None,
+        help="Path to stacked HUD JPEG (optional when --probe provides hud_image_path).",
+    )
+    p_identify.add_argument(
+        "--games",
+        type=int,
+        default=None,
+        help="Number of games stacked in hud_image (required without --probe).",
+    )
+    p_identify.add_argument(
+        "--probe",
+        default=None,
+        help="Path to segments.json produced by `vodmark extract`; auto-loads HUD path and backfills champions.",
+    )
+    p_identify.add_argument(
+        "--out",
+        default=None,
+        help="Optional path to write the output JSON (supports in-place update of --probe).",
+    )
+    p_identify.add_argument("--vlm-model", default=None, help="Override VLM model slug.")
+    p_identify.add_argument(
+        "--vlm-timeout",
+        type=float,
+        default=45.0,
+        help="HTTP timeout for the VLM API request in seconds (default: 45.0).",
+    )
+    p_identify.add_argument(
+        "--format",
+        choices=["json", "bilibili"],
+        default="json",
+        help="Output format (default: json).",
+    )
+    return parser
+
+
+def _handle_analyze(args: argparse.Namespace) -> int:
+    cfg = PipelineConfig(
+        min_duration_sec=args.min_duration,
+        coarse_step_sec=args.step,
+        enable_vlm=args.vlm,
+        save_hud_path=args.save_hud,
+    )
+    bvid = _extract_bvid(args.target)
+    if bvid:
+        if args.vlm:
+            print(
+                "Note: --vlm is skipped in bilibili videoshot mode (480x270 sprites are too blurry for champion recognition).",
+                file=sys.stderr,
+            )
+        result = analyze_bilibili_videoshot(bvid, part=args.part, config=cfg)
+    else:
+        vlm_cfg = VLMConfig.from_env(model_override=args.vlm_model) if args.vlm else None
+        result = analyze_local_video(args.target, config=cfg, vlm_config=vlm_cfg)
+
+    if args.format == "bilibili":
+        print(format_bilibili_chapters(result))
+    else:
+        print(format_json(result))
+    return 0
+
+
+def _handle_extract(args: argparse.Namespace) -> int:
+    cfg = PipelineConfig(
+        min_duration_sec=args.min_duration,
+        coarse_step_sec=args.step,
+        frame_timeout_sec=args.frame_timeout,
+        max_hud_bytes=args.max_hud_bytes,
+        enable_vlm=False,
+    )
+    result = extract_local_video(
+        args.video,
+        config=cfg,
+        out_dir=args.out_dir,
+        hud_out=args.hud_out,
+        json_out=args.json_out,
+    )
+    print(format_json(result))
+    return 0
+
+
+def _handle_identify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if not args.probe and not args.hud_image:
+        parser.error("identify requires either <hud_image> --games <N> or --probe <segments.json>.")
+
+    if args.probe:
+        probe_path = Path(args.probe).expanduser().resolve()
+        if not probe_path.is_file():
+            raise FileNotFoundError(f"Probe JSON not found: {probe_path}")
+        raw = json.loads(probe_path.read_text(encoding="utf-8"))
+        probe = AnalysisResult.from_dict(raw)
+
+        if not probe.skipped and probe.segments:
+            hud_override = args.hud_image
+            if not hud_override and probe.hud_image_path:
+                raw_hud = Path(probe.hud_image_path)
+                if not raw_hud.is_absolute() and not raw_hud.is_file():
+                    candidate = probe_path.parent / raw_hud
+                    if candidate.is_file():
+                        hud_override = str(candidate)
+            vlm_cfg = VLMConfig.from_env(model_override=args.vlm_model)
+            vlm_cfg.timeout_sec = args.vlm_timeout
+            probe = identify_probe_result(
+                probe,
+                config=vlm_cfg,
+                hud_image_override=hud_override,
+            )
+
+        json_text = format_json(probe)
+        if args.out:
+            out_path = Path(args.out).expanduser().resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json_text + "\n", encoding="utf-8")
+
+        if args.format == "bilibili":
+            print(format_bilibili_chapters(probe))
+        else:
+            print(json_text)
+        return 0
+
+    if args.games is None or args.games <= 0:
+        parser.error("identify <hud_image> requires --games <N> with N >= 1.")
+
+    vlm_cfg = VLMConfig.from_env(model_override=args.vlm_model)
+    vlm_cfg.timeout_sec = args.vlm_timeout
+    hud_path = str(Path(args.hud_image).expanduser().resolve())
+    guesses, tokens = identify_hud_image(hud_path, args.games, vlm_cfg)
+
+    json_text = format_identify_json(
+        hud_image_path=hud_path,
+        game_count=args.games,
+        model=vlm_cfg.model,
+        guesses=guesses,
+        vlm_tokens=tokens,
+    )
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json_text + "\n", encoding="utf-8")
+
+    if args.format == "bilibili":
+        print(format_identify_bilibili(guesses))
+    else:
+        print(json_text)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "analyze":
+        return _handle_analyze(args)
+    if args.command == "extract":
+        return _handle_extract(args)
+    if args.command == "identify":
+        return _handle_identify(args, parser)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
