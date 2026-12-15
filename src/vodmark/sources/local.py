@@ -122,12 +122,26 @@ def _read_clock_with_budget(
     return result
 
 
+def _compute_hud_target_ts(seg: GameSegment, duration: int) -> int:
+    """Pick a mid-game timestamp where Q/W/E/R are typically unlocked (lv6+, ~8min+)."""
+    max_ts = max(0, duration - 1)
+    lo = min(max_ts, max(0, seg.start_sec))
+    hi = min(max_ts, max(lo, seg.end_sec))
+    seg_len = hi - lo
+    if seg_len <= 90:
+        return (lo + hi) // 2
+    mid = lo + seg_len // 2
+    preferred = max(mid, lo + 480)
+    upper_safe = max(lo + 60, hi - 60)
+    target = min(upper_safe, preferred)
+    return min(hi, max(lo, target))
+
+
 def _build_hud_candidate_timestamps(seg: GameSegment, duration: int) -> list[int]:
     max_ts = max(0, duration - 1)
     lo = min(max_ts, max(0, seg.start_sec))
     hi = min(max_ts, max(lo, seg.end_sec))
-    target = max(seg.start_sec + 60, min(seg.end_sec - 30, seg.start_sec + 300))
-    target = min(hi, max(lo, target))
+    target = _compute_hud_target_ts(seg, duration)
 
     candidates: list[int] = []
     seen: set[int] = set()
@@ -390,8 +404,7 @@ def analyze_local_video(
             for seg in segments:
                 _check_cancelled(cancel_event, "hud_extraction")
                 _check_deadline(deadline, "hud_extraction")
-                target_ts = max(seg.start_sec + 60, min(seg.end_sec - 30, seg.start_sec + 300))
-                target_ts = min(max(0, duration - 1), max(0, target_ts))
+                target_ts = _compute_hud_target_ts(seg, duration)
 
                 # Prefer reusing a coarse-scan frame already confirmed in-game within [start, end]
                 reusable_ts = [

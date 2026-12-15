@@ -1187,3 +1187,27 @@ def test_ffmpeg_extract_frame_skips_spawn_when_cancel_event_set(
     )
     with pytest.raises(ExtractionCancelledError):
         probe_duration(tmp_path / "v.mp4", timeout_sec=5.0, cancel_event=cancel_event)
+
+
+def test_compute_hud_target_ts_prefers_midgame_post_lv6() -> None:
+    from vodmark.sources.local import _compute_hud_target_ts
+
+    # 15.5m match: picks >= 8min into match (lv6+ so R icon is unlocked)
+    seg_15m = GameSegment(index=1, start_sec=56, end_sec=984)
+    assert _compute_hud_target_ts(seg_15m, duration=1020) == 536
+
+    # 33m match: picks midpoint (~16.5m in)
+    seg_33m = GameSegment(index=2, start_sec=1619, end_sec=3598)
+    assert _compute_hud_target_ts(seg_33m, duration=3600) == 2608
+
+    # 10m match: stays 60s before end while >= 8min
+    seg_10m = GameSegment(index=3, start_sec=0, end_sec=600)
+    assert _compute_hud_target_ts(seg_10m, duration=600) == 480
+
+    # 5m short match: clamps to hi - 60s (hi = min(duration - 1, end_sec) = 299)
+    seg_5m = GameSegment(index=4, start_sec=0, end_sec=300)
+    assert _compute_hud_target_ts(seg_5m, duration=300) == 239
+
+    # Very short boundary segment: midpoint
+    seg_short = GameSegment(index=5, start_sec=100, end_sec=160)
+    assert _compute_hud_target_ts(seg_short, duration=200) == 130
