@@ -1,8 +1,7 @@
 name: 测试并发布镜像
 
-# main 有 push 就构建：test 与 build 两个 job 并行，全部成功后上传 OCI 归档 artifact（image）。
-# 推送由家庭服务器 T630（t630-acr-relay.timer）主动出站拉取 artifact，
-# 现签短效 ACR 令牌后推送到阿里云 ACR 杭州 peari/vodmark:sha-<完整提交号> 和 :latest。
+# main 有 push 就构建：先运行 test，通过后构建 linux/amd64 镜像并推送到 GHCR（:latest 与 :sha-<完整提交号>），
+# 同时上传 OCI 归档 artifact（image），供家庭服务器 T630（t630-acr-relay.timer）拉取并推送到阿里云 ACR 杭州 peari/vodmark。
 on:
   push:
     branches: ["main"]
@@ -11,10 +10,12 @@ on:
       - "**/*.md"
       - ".github/**"
       - ".gitignore"
+      - "LICENSE"
   workflow_dispatch:
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
   group: image
@@ -38,12 +39,32 @@ jobs:
           uv run pytest -v
 
   build:
-    name: 构建
+    name: 构建并发布
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 构建并推送镜像到 GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
       - name: 打包镜像（导出 OCI 归档）
         uses: docker/build-push-action@v6
         with:
@@ -54,17 +75,17 @@ jobs:
           sbom: false
           outputs: type=oci,dest=image.tar
           cache-from: type=gha
-          cache-to: type=gha,mode=max
       - uses: actions/upload-artifact@v4
         with:
           name: image
           path: image.tar
           compression-level: 0
           retention-days: 7
-      - name: 镜像已保存（等待 T630 轮询推送）
+      - name: 发布摘要
         run: |
-          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          ### 镜像已构建并保存
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ### 镜像已发布
 
-          `image` 归档保留 **7 天**。测试与构建均通过后，T630（`t630-acr-relay.timer`）会自动拉取归档并推送到阿里云 ACR 杭州 `peari/vodmark`。
+          - **GHCR**：\`ghcr.io/${{ github.repository }}:latest\`、\`ghcr.io/${{ github.repository }}:sha-${{ github.sha }}\`
+          - **OCI 归档**：\`image\` 保留 **7 天**，T630（\`t630-acr-relay.timer\`）会自动拉取并推送到阿里云 ACR 杭州 \`peari/vodmark\`。
           EOF

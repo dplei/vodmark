@@ -3,6 +3,7 @@ name = "vodmark"
 version = "0.1.0"
 description = "Fast, low-token chapter and game-state marker for gaming VODs (starting with League of Legends)."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "pillow>=10.0.0",
