@@ -113,3 +113,28 @@ uv run vodmark analyze BV1RaUFzcEsW --part 1 --format bilibili
 ## Architecture & Integration
 
 See [docs/design.md](docs/design.md) for the full architecture, `segments.json` schema, benchmark numbers, Lubic-Agent pre-delete gate protocol, and cloud/T630 deployment patterns.
+
+### Shared LoL recognition service
+
+Run one instance beside the controller. Agents keep using the existing extract
+endpoint. Build a pinned index from Riot Data Dragon once, then serve it offline.
+
+```bash
+uv run python -m vodmark.icons build 16.24.1 /path/to/lol.npz
+uv run python -m vodmark.icons serve /path/to/lol.npz --host 127.0.0.1 --port 8091
+```
+
+For Docker, use the same vodmark image with `python -m vodmark.icons` as the
+command. Mount the index read-only for serving, readable by the container user.
+Bind to 0.0.0.0 only on a private controller network without publishing the port.
+The service has no authentication. Rebuild and restart to change patches.
+It needs neither a recording mount nor a VLM key.
+
+`POST /v1/identify` takes a raw JPEG (up to 512 KiB) and `X-Hud-Rows` (1–12
+equal-height crops). The response contains the patch, per-row candidates and
+QWER similarities, accepted games and unresolved 1-based row numbers. Mixed
+results include a base64 JPEG of just the remaining rows in order. Use the
+original image if all rows are unresolved. These are similarity scores, not
+probabilities. Initial acceptance requires three scores of at least 0.68, a
+best-three mean of at least 0.78 and a lead of at least 0.12. Validate these
+thresholds against labeled recordings before interpreting coverage or accuracy.
