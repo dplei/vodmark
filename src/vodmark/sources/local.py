@@ -36,6 +36,7 @@ from vodmark.sources.flv import SparseFLV
 from vodmark.vlm import VLMConfig, backfill_champions, identify_lol_champions
 
 logger = logging.getLogger(__name__)
+diagnostics_logger = logging.getLogger("vodmark.extraction")
 
 _MAX_CONSECUTIVE_COARSE_FAILURES = 5
 _HUD_RETRY_OFFSETS = (0, 30, -30, 90, -90)
@@ -168,11 +169,13 @@ def _sample_frame(
 ) -> int | None:
     _check_cancelled(cancel_event, "frame_sampling")
     _check_deadline(deadline, "frame_sampling")
+    started = time.monotonic()
     ts = target
     if sparse:
         path = out.with_suffix(".flv")
         actual = sparse.sample(target, path)
         if actual is None:
+            diagnostics_logger.info("frame_miss sample=%s target_sec=%d reason=no_keyframe", out.stem, target)
             return None
         ts = actual
     timeout = _remaining_budget(deadline, timeout_sec, "frame_sampling")
@@ -181,7 +184,27 @@ def _sample_frame(
     )
     _check_cancelled(cancel_event, "frame_sampling")
     _check_deadline(deadline, "frame_sampling")
-    return ts if ok else None
+    if not ok and sparse and target == 0 and time.monotonic() < started + timeout_sec:
+        # A tag marked as a keyframe may still be unusable in isolation.
+        # Share the first attempt's deadline and keep the replacement's real PTS.
+        replacement = sparse.next_keyframe(path)
+        remaining = started + timeout_sec - time.monotonic()
+        if replacement is not None and remaining > 0:
+            _check_cancelled(cancel_event, "frame_sampling")
+            timeout = _remaining_budget(deadline, remaining, "frame_sampling")
+            out.unlink(missing_ok=True)
+            ok = _call_extract_frame(path, 0, out, timeout_sec=timeout, cancel_event=cancel_event)
+            _check_cancelled(cancel_event, "frame_sampling")
+            _check_deadline(deadline, "frame_sampling")
+            ts = replacement
+            if ok:
+                diagnostics_logger.info("frame_recovered sample=%s target_sec=0 actual_sec=%d", out.stem, ts)
+    if not ok:
+        diagnostics_logger.info(
+            "frame_miss sample=%s target_sec=%d actual_sec=%d reason=ffmpeg_failed", out.stem, target, ts
+        )
+        return None
+    return ts
 
 
 def _refine_end_time(
@@ -266,30 +289,41 @@ def _coarse_scan(
     deadline: float | None,
     cancel_event: threading.Event | None,
     sparse: SparseFLV | None,
-) -> tuple[list[FrameObservation], dict[int, Path], bool, int]:
+    result: AnalysisResult,
+) -> tuple[list[FrameObservation], dict[int, Path]]:
     workers = _worker_limit(cfg.max_workers)
     observations = []
     frames = {}
     seen = set()
-    partial = False
+    stats_lock = threading.Lock()
     failures = 0
     step = cfg.coarse_step_sec
     targets = range(0, duration, step)
+    result.planned_samples = len(targets)
+    result.effective_step_sec = step
+    timings = result.stage_timings
+    timings["frame_extraction"] = timings["ocr"] = 0.0
 
     def grab(target: int) -> tuple[int, Path] | None:
         out = tmp_dir / f"f_{target}.jpg"
-        ts = _sample_frame(path, target, out, sparse, deadline, cfg.frame_timeout_sec, cancel_event)
+        start = time.monotonic()
+        try:
+            ts = _sample_frame(path, target, out, sparse, deadline, cfg.frame_timeout_sec, cancel_event)
+        finally:
+            with stats_lock:
+                result.attempted_samples += 1
+                timings["frame_extraction"] += time.monotonic() - start
         return (ts, out) if ts is not None else None
 
     if not targets:
-        return [], {}, False, step
+        return [], {}
 
     # Probe both ends first. Recompute affordable spacing after each batch,
     # counting serial OCR as well as parallel decoding against the budget.
     pending = [targets[0], targets[-1]] if len(targets) > 1 else list(targets)
     cursor = 0
     started = time.monotonic()
-    attempted = 0
+    timeout_reason = "coarse_scan_timeout"
     with ThreadPoolExecutor(max_workers=workers) as pool:
         try:
             while pending or cursor + step < targets[-1]:
@@ -298,40 +332,47 @@ def _coarse_scan(
                 if not pending:
                     if deadline is not None:
                         now = time.monotonic()
-                        cost = max(1e-6, (now - started) / attempted)
+                        cost = max(1e-6, (now - started) / result.attempted_samples)
                         slots = int((deadline - now) / (cost * 1.15))
                         if slots < 1:
-                            partial = True
+                            result.mark_partial("coarse_budget_exhausted")
                             break
                         span = targets[-1] - cursor
                         step = max(step, math.ceil(span / (slots + 1)))
-                        partial |= step > cfg.coarse_step_sec
+                        result.adaptive = step > cfg.coarse_step_sec
+                        result.effective_step_sec = step
                     stop = min(targets[-1], cursor + (workers + 1) * step)
                     pending = list(range(cursor + step, stop, step))
                     cursor = pending[-1]
                 batch, pending = pending[:workers], pending[workers:]
                 for item in pool.map(grab, batch):
-                    attempted += 1
                     _check_cancelled(cancel_event, "coarse_scan")
                     _check_deadline(deadline, "coarse_scan")
                     if item is None:
-                        partial = True
+                        result.mark_partial("coarse_frame_failed")
                         failures += 1
                         if failures >= _MAX_CONSECUTIVE_COARSE_FAILURES:
-                            logger.warning("Coarse scan circuit breaker tripped on %s", path)
-                            return observations, frames, True, step
+                            logger.warning("Coarse scan circuit breaker tripped after %d failures", failures)
+                            result.mark_partial("coarse_circuit_breaker")
+                            return observations, frames
                         continue
                     failures = 0
                     ts, frame = item
                     if ts in seen:
-                        partial = True
+                        result.mark_partial("coarse_duplicate_timestamp")
                         continue
                     seen.add(ts)
-                    with Image.open(frame) as img:
-                        hud = is_lol_hud_present(img)
-                        clock = _read_clock_with_budget(
-                            ocr, crop_normalized(img, TOP_RIGHT_CLOCK_ROI), deadline, "clock_ocr"
-                        )
+                    timeout_reason = "coarse_ocr_timeout"
+                    ocr_start = time.monotonic()
+                    try:
+                        with Image.open(frame) as img:
+                            hud = is_lol_hud_present(img)
+                            clock = _read_clock_with_budget(
+                                ocr, crop_normalized(img, TOP_RIGHT_CLOCK_ROI), deadline, "clock_ocr"
+                            )
+                    finally:
+                        timings["ocr"] += time.monotonic() - ocr_start
+                    timeout_reason = "coarse_scan_timeout"
                     if hud:
                         frames[ts] = frame
                     observations.append(FrameObservation(ts, clock[0] if clock else None, hud))
@@ -339,8 +380,8 @@ def _coarse_scan(
             _check_cancelled(cancel_event, "coarse_scan")
             if not observations:
                 raise
-            partial = True
-    return observations, frames, partial, step
+            result.mark_partial(timeout_reason)
+    return observations, frames
 
 
 def analyze_local_video(
@@ -383,16 +424,14 @@ def analyze_local_video(
     _check_cancelled(cancel_event, "probe_duration")
     _check_deadline(deadline, "probe_duration")
 
+    result = AnalysisResult(source=str(path), source_type="local", duration_sec=duration, game=cfg.game)
+    timings = result.stage_timings
+    timings["probe"] = round(time.monotonic() - t0, 3)
     if duration < cfg.min_duration_sec:
-        return AnalysisResult(
-            source=str(path),
-            source_type="local",
-            duration_sec=duration,
-            game=cfg.game,
-            skipped=True,
-            skip_reason=f"duration_below_threshold ({duration}s < {cfg.min_duration_sec}s)",
-            elapsed_sec=round(time.monotonic() - t0, 2),
-        )
+        result.skipped = True
+        result.skip_reason = f"duration_below_threshold ({duration}s < {cfg.min_duration_sec}s)"
+        result.elapsed_sec = round(time.monotonic() - t0, 2)
+        return result
 
     _check_cancelled(cancel_event, "ocr_init")
     _check_deadline(deadline, "ocr_init")
@@ -406,9 +445,12 @@ def analyze_local_video(
 
     with tempfile.TemporaryDirectory(prefix="vodmark_") as tmp:
         tmp_dir = Path(tmp)
-        observations, coarse_in_game_frames, partial, step = _coarse_scan(
-            path, duration, cfg, tmp_dir, ocr, scan_deadline, cancel_event, sparse
+        scan_start = time.monotonic()
+        observations, coarse_in_game_frames = _coarse_scan(
+            path, duration, cfg, tmp_dir, ocr, scan_deadline, cancel_event, sparse, result
         )
+        timings["coarse_scan"] = time.monotonic() - scan_start
+        result.successful_samples = len(observations)
         observations.sort(key=lambda obs: obs.ts)
         _check_cancelled(cancel_event, "coarse_scan")
         _check_deadline(deadline, "coarse_scan")
@@ -428,11 +470,12 @@ def analyze_local_video(
                 video_duration_sec=duration,
             )
 
+        refine_start = time.monotonic()
         # 4. Binary search refinement for each match's end timestamp
         for seg in segments:
             _check_cancelled(cancel_event, "binary_search_refinement")
             try:
-                upper = min(duration - 1, seg.end_sec + step)
+                upper = min(duration - 1, seg.end_sec + result.effective_step_sec)
                 seg.end_sec = _refine_end_time(
                     path,
                     seg.end_sec,
@@ -447,16 +490,19 @@ def analyze_local_video(
                     cancel_event=cancel_event,
                 )
             except ExtractionTimeoutError:
-                partial = True
+                result.mark_partial("refinement_timeout")
                 break
             seg.continues_to_next_part = (duration - seg.end_sec) <= 15
 
+        hud_start = time.monotonic()
+        timings["refinement"] = hud_start - refine_start
         # 5. Crop 1080p HUD strips (validated) & optionally identify champions in 1 VLM call
         hud_path_out: str | None = None
         hud_strips_count = 0
         hud_strip_segment_indices: list[int] = []
         vlm_tokens: dict[str, int] | None = None
 
+        timings["hud"] = 0.0
         if segments and (cfg.enable_vlm or cfg.save_hud_path):
             strips: list[Image.Image] = []
             for seg in segments:
@@ -488,7 +534,7 @@ def analyze_local_video(
                             cfg.frame_timeout_sec, cancel_event,
                         )
                     except ExtractionTimeoutError:
-                        partial = True
+                        result.mark_partial("hud_timeout")
                         break
                     if actual is None or not seg.start_sec <= actual <= seg.end_sec:
                         continue
@@ -508,26 +554,22 @@ def analyze_local_video(
                     _check_deadline(deadline, "hud_save")
                     hud_path_out = str(out_p)
 
-                if cfg.enable_vlm:
-                    vcfg = vlm_config or VLMConfig.from_env()
-                    guesses, vlm_tokens = identify_lol_champions(stacked, len(strips), vcfg)
-                    backfill_champions(segments, guesses, hud_strip_segment_indices)
+            timings["hud"] = time.monotonic() - hud_start
+            if strips and cfg.enable_vlm:
+                vcfg = vlm_config or VLMConfig.from_env()
+                guesses, vlm_tokens = identify_lol_champions(stacked, len(strips), vcfg)
+                backfill_champions(segments, guesses, hud_strip_segment_indices)
 
     _check_cancelled(cancel_event, "finalize")
     _check_deadline(deadline, "finalize")
-    return AnalysisResult(
-        source=str(path),
-        source_type="local",
-        duration_sec=duration,
-        game=cfg.game,
-        elapsed_sec=round(time.monotonic() - t0, 2),
-        partial=partial,
-        vlm_tokens=vlm_tokens,
-        hud_image_path=hud_path_out,
-        hud_strips_count=hud_strips_count,
-        hud_strip_segment_indices=hud_strip_segment_indices,
-        segments=segments,
-    )
+    result.elapsed_sec = round(time.monotonic() - t0, 2)
+    result.stage_timings = {k: round(v, 3) for k, v in timings.items()}
+    result.vlm_tokens = vlm_tokens
+    result.hud_image_path = hud_path_out
+    result.hud_strips_count = hud_strips_count
+    result.hud_strip_segment_indices = hud_strip_segment_indices
+    result.segments = segments
+    return result
 
 
 def extract_local_video(

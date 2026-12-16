@@ -27,6 +27,7 @@ from vodmark.ocr import ClockOCR, RapidClockOCR
 from vodmark.sources.local import extract_local_video
 
 logger = logging.getLogger(__name__)
+diagnostics_logger = logging.getLogger("vodmark.extraction")
 
 _MAX_REQUEST_BODY_BYTES = 64 * 1024
 
@@ -232,6 +233,7 @@ class VodmarkRequestHandler(BaseHTTPRequestHandler):
         timeout_sec: float = req["timeout_sec"]
         acquired = self.server.concurrency_sem.acquire(timeout=timeout_sec)
         if not acquired:
+            diagnostics_logger.warning("extract_timeout stage=queue timeout_sec=%s", timeout_sec)
             self._send_json(
                 HTTPStatus.GATEWAY_TIMEOUT,
                 {"error": f"Timed out waiting for extraction slot after {timeout_sec}s."},
@@ -248,6 +250,7 @@ class VodmarkRequestHandler(BaseHTTPRequestHandler):
 
             remaining_timeout = timeout_sec - (time.monotonic() - t0)
             if remaining_timeout <= 0:
+                diagnostics_logger.warning("extract_timeout stage=queue timeout_sec=%s", timeout_sec)
                 self._send_json(
                     HTTPStatus.GATEWAY_TIMEOUT,
                     {"error": f"Extraction timed out after {timeout_sec}s."},
@@ -282,7 +285,21 @@ class VodmarkRequestHandler(BaseHTTPRequestHandler):
                         if hud_file.is_file():
                             hud_jpeg_base64 = base64.b64encode(hud_file.read_bytes()).decode("ascii")
 
-                if time.monotonic() - t0 >= timeout_sec:
+                elapsed = time.monotonic() - t0
+                diagnostics = result.diagnostics()
+                diagnostics_logger.info("extract_summary %s", json.dumps({
+                    **diagnostics,
+                    "duration_sec": result.duration_sec,
+                    "requested_step_sec": cfg.coarse_step_sec,
+                    "timeout_sec": timeout_sec,
+                    "queue_sec": round(timeout_sec - remaining_timeout, 3),
+                    "request_sec": round(elapsed, 3),
+                    "status": 504 if elapsed >= timeout_sec else 200,
+                    "skipped": result.skipped,
+                    "segments": len(result.segments),
+                    "hud_strips": result.hud_strips_count,
+                }))
+                if elapsed >= timeout_sec:
                     self._send_json(
                         HTTPStatus.GATEWAY_TIMEOUT,
                         {"error": f"Extraction timed out after {timeout_sec}s."},
@@ -293,8 +310,7 @@ class VodmarkRequestHandler(BaseHTTPRequestHandler):
                     "schema_version": result.schema_version,
                     "game": result.game,
                     "duration_sec": result.duration_sec,
-                    "partial": result.partial,
-                    "elapsed_sec": result.elapsed_sec,
+                    **diagnostics,
                     "skipped": result.skipped,
                     "skip_reason": result.skip_reason,
                     "segments": [
@@ -325,6 +341,7 @@ class VodmarkRequestHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
         except ExtractionTimeoutError as exc:
+            diagnostics_logger.warning("extract_timeout elapsed_sec=%.3f error=%s", time.monotonic() - t0, exc)
             self._send_json(HTTPStatus.GATEWAY_TIMEOUT, {"error": str(exc)})
         except FileNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})

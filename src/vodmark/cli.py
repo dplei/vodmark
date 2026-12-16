@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import sys
 from pathlib import Path
@@ -282,6 +283,8 @@ def _handle_extract(args: argparse.Namespace) -> int:
 
 
 def _handle_serve(args: argparse.Namespace) -> int:
+    logging.basicConfig()
+    logging.getLogger("vodmark.extraction").setLevel(logging.INFO)
     return run_server(
         host=args.host,
         port=args.port,

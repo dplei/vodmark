@@ -96,6 +96,31 @@ class AnalysisResult:
     hud_strip_segment_indices: list[int] = field(default_factory=list)
     segments: list[GameSegment] = field(default_factory=list)
     partial: bool = False
+    adaptive: bool = False
+    partial_reasons: list[str] = field(default_factory=list)
+    planned_samples: int = 0
+    attempted_samples: int = 0
+    successful_samples: int = 0
+    effective_step_sec: int = 0
+    stage_timings: dict[str, float] = field(default_factory=dict)
+
+    def mark_partial(self, reason: str) -> None:
+        self.partial = True
+        if reason not in self.partial_reasons:
+            self.partial_reasons.append(reason)
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "partial": self.partial,
+            "adaptive": self.adaptive,
+            "partial_reasons": self.partial_reasons,
+            "planned_samples": self.planned_samples,
+            "attempted_samples": self.attempted_samples,
+            "successful_samples": self.successful_samples,
+            "effective_step_sec": self.effective_step_sec,
+            "stage_timings": self.stage_timings,
+            "elapsed_sec": self.elapsed_sec,
+        }
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -117,6 +142,13 @@ class AnalysisResult:
             game=str(data.get("game", "lol")),
             schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
             partial=bool(data.get("partial", False)),
+            adaptive=bool(data.get("adaptive", False)),
+            partial_reasons=list(data.get("partial_reasons") or []),
+            planned_samples=int(data.get("planned_samples", 0)),
+            attempted_samples=int(data.get("attempted_samples", 0)),
+            successful_samples=int(data.get("successful_samples", 0)),
+            effective_step_sec=int(data.get("effective_step_sec", 0)),
+            stage_timings=dict(data.get("stage_timings") or {}),
             skipped=bool(data.get("skipped", False)),
             skip_reason=data.get("skip_reason"),
             elapsed_sec=float(data.get("elapsed_sec", 0.0)),

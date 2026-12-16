@@ -303,6 +303,8 @@ def test_coarse_scan_consecutive_failure_circuit_breaker(
     )
     assert res.segments == []
     assert attempts == 5
+    assert res.partial_reasons == ["coarse_frame_failed", "coarse_circuit_breaker"]
+    assert res.attempted_samples == 5 and res.successful_samples == 0
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +379,8 @@ def _http_request(
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-def test_sidecar_http_server_endpoints_and_concurrency(tmp_path: Path) -> None:
+def test_sidecar_http_server_endpoints_and_concurrency(tmp_path: Path, caplog) -> None:
+    caplog.set_level(logging.INFO, logger="vodmark.extraction")
     video_ok = tmp_path / "part_001.flv"
     video_ok.write_bytes(b"video-data")
     video_short = tmp_path / "short.flv"
@@ -479,6 +482,11 @@ def test_sidecar_http_server_endpoints_and_concurrency(tmp_path: Path) -> None:
         assert data["game"] == "lol"
         assert data["duration_sec"] == 3600
         assert data["partial"] is False
+        assert data["adaptive"] is False and data["partial_reasons"] == []
+        assert data["stage_timings"] == {}
+        summary = next(r.message for r in caplog.records if r.message.startswith("extract_summary "))
+        assert json.loads(summary.split(" ", 1)[1])["hud_strips"] == 1
+        assert str(video_ok) not in summary and "hud_jpeg_base64" not in summary
         assert data["elapsed_sec"] >= 0
         assert data["skipped"] is False
         assert data["hud_strip_segment_indices"] == [1]
@@ -1242,6 +1250,7 @@ def test_budgeted_scan_spreads_samples_and_keeps_hud(tmp_path, monkeypatch):
         video, PipelineConfig(coarse_step_sec=120, max_workers=1, total_timeout_sec=40),
         out_dir=tmp_path, ocr_backend=_FakeClockOCR({i: i for i in range(3600)}),
     )
+    assert result.adaptive and result.partial_reasons == ["refinement_timeout"]
     assert result.partial and now < 40
     assert 2 <= len(samples) < 30 and max(samples) >= 3300
     assert result.segments[0].sample_count == len(samples)
@@ -1287,16 +1296,17 @@ def test_soft_stop_during_coarse_scan_keeps_completed_observations(tmp_path, mon
         video, PipelineConfig(max_workers=1, total_timeout_sec=10),
         out_dir=tmp_path, ocr_backend=_FakeClockOCR({0: 0, 840: 840}),
     )
+    assert result.partial_reasons == ["coarse_scan_timeout", "refinement_timeout"]
     assert result.partial and 8 <= now < 10
     assert result.segments[0].sample_count == 2
     assert result.hud_strip_segment_indices == [1]
     assert (tmp_path / "hud.jpg").is_file()
 
 
-def test_sparse_flv_decodes_actual_keyframe(tmp_path, monkeypatch):
+@pytest.fixture
+def sparse_flv_video(tmp_path, monkeypatch):
     import shutil
     from vodmark.sources import flv
-    from vodmark.ffmpeg import extract_frame
 
     if not shutil.which("ffmpeg"):
         pytest.skip("ffmpeg unavailable")
@@ -1312,6 +1322,14 @@ def test_sparse_flv_decodes_actual_keyframe(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(flv, "_MIN_SIZE", 1)
     monkeypatch.setattr(flv, "_WINDOW", video.stat().st_size // 4)
+    return video
+
+
+def test_sparse_flv_decodes_actual_keyframe(tmp_path, sparse_flv_video):
+    from vodmark.sources import flv
+    from vodmark.ffmpeg import extract_frame
+
+    video = sparse_flv_video
     reader = flv.SparseFLV.open(video, 30)
     assert reader is not None
     mini = tmp_path / "key.flv"
@@ -1377,3 +1395,107 @@ def test_refinement_leaves_time_for_non_interruptible_ocr(tmp_path, monkeypatch)
     )
     assert result.partial and now <= 35
     assert result.hud_strip_segment_indices == [1]
+
+
+def test_adaptive_spacing_alone_is_not_partial(tmp_path, monkeypatch):
+    from vodmark.sources import local
+
+    video = tmp_path / "adaptive.mp4"
+    video.touch()
+    now = 0.0
+
+    def grab(path, ts, out, timeout_sec):
+        nonlocal now
+        now += 2
+        _make_frame(out, ts, in_game=False)
+        return True
+
+    monkeypatch.setattr(local, "probe_duration", lambda *a, **kw: 3599)
+    monkeypatch.setattr(local, "extract_frame", grab)
+    monkeypatch.setattr(local, "time", type("Clock", (), {"monotonic": lambda: now}))
+    result = extract_local_video(
+        video, PipelineConfig(coarse_step_sec=120, max_workers=1, total_timeout_sec=40),
+        ocr_backend=_FakeClockOCR({}),
+    )
+    assert not result.partial and result.partial_reasons == []
+    assert result.adaptive and result.effective_step_sec > 120
+    assert result.planned_samples == 30
+    assert 2 < result.successful_samples == result.attempted_samples < 30
+    assert result.stage_timings["frame_extraction"] == now
+    assert AnalysisResult.from_dict(result.to_dict()) == result
+
+
+@pytest.mark.parametrize("delay,reason", [(3.5, "coarse_budget_exhausted"), (4.1, "coarse_ocr_timeout")])
+def test_diagnostics_distinguish_ocr_deadline_from_estimate(tmp_path, monkeypatch, delay, reason):
+    from vodmark.sources import local
+
+    video = tmp_path / "slow.mp4"
+    video.touch()
+    now = 0.0
+
+    class SlowClock:
+        def read_clock(self, crop):
+            nonlocal now
+            now += delay
+            return None
+
+    def grab(path, ts, out, timeout_sec):
+        _make_frame(out, ts, in_game=False)
+        return True
+
+    monkeypatch.setattr(local, "probe_duration", lambda *a, **kw: 900)
+    monkeypatch.setattr(local, "extract_frame", grab)
+    monkeypatch.setattr(local, "time", type("Clock", (), {"monotonic": lambda: now}))
+    result = extract_local_video(
+        video, PipelineConfig(max_workers=1, total_timeout_sec=10), ocr_backend=SlowClock()
+    )
+    assert result.partial and not result.adaptive
+    assert result.partial_reasons == [reason]
+    assert result.attempted_samples == 2
+    assert result.successful_samples == (1 if delay > 4 else 2)
+    assert result.stage_timings["ocr"] == 2 * delay
+
+def test_sparse_flv_recovers_bad_first_keyframe(tmp_path, sparse_flv_video, caplog):
+    from vodmark.sources import flv, local
+
+    video = sparse_flv_video
+    data = bytearray(video.read_bytes())
+    pos, _, tag = next(flv._tags(data, 1))
+    # Keep the FLV tag and its timestamp intact, corrupt only the AVC payload.
+    data[pos + 16:pos + len(tag) - 4] = bytes(len(tag) - 20)
+    video.write_bytes(data)
+    reader = flv.SparseFLV.open(video, 30)
+    assert reader is not None
+    caplog.set_level(logging.INFO, logger="vodmark.extraction")
+    out = tmp_path / "f_0.jpg"
+    assert local._sample_frame(video, 0, out, reader, None, 5, None) == 2
+    with Image.open(out) as img:
+        img.verify()
+    assert "frame_recovered" in caplog.text
+    assert "ffmpeg_failure" in caplog.text
+
+
+@pytest.mark.parametrize("delay,expected", [(2, [5, 3]), (5, [5])])
+def test_first_frame_retry_shares_timeout(tmp_path, monkeypatch, delay, expected):
+    from vodmark.sources import local
+
+    now = 0.0
+    calls = []
+
+    class Reader:
+        def sample(self, target, dest):
+            return 0
+
+        def next_keyframe(self, dest):
+            return 2
+
+    def fail(path, ts, out, timeout_sec):
+        nonlocal now
+        calls.append(timeout_sec)
+        now += delay
+        return False
+
+    monkeypatch.setattr(local, "time", type("Clock", (), {"monotonic": lambda: now}))
+    monkeypatch.setattr(local, "extract_frame", fail)
+    assert local._sample_frame(tmp_path / "v.flv", 0, tmp_path / "f_0.jpg", Reader(), None, 5, None) is None
+    assert calls == expected

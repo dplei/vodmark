@@ -37,9 +37,26 @@ Endpoints:
 - `GET /health` → `200 OK` `{"status": "ok", "version": "0.1.0"}`
 - `POST /v1/extract` → accepts `{video_path, game="lol", min_duration_sec=600, coarse_step_sec=120, timeout_sec=45, max_hud_bytes=100000}` and returns `schema_version`, `game`, `duration_sec`, `partial`, `elapsed_sec`, `skipped`, `skip_reason`, `segments`, `hud_strip_segment_indices`, and `hud_jpeg_base64`.
   - A 40s budget reserves 8s for refinement and finalization. Optional frame work stops at 35s to leave room for in-flight OCR, cached HUD assembly and output. The first and last scheduled samples are processed first. Each batch uses measured decoding and OCR time to adjust the remaining spacing.
-  - HTTP 200 with `partial: true` indicates reduced sampling, lost samples or interrupted refinement/HUD retries. Matches can be missed and end times can be approximate. An empty partial result does not establish that no games occurred. `elapsed_sec` measures extraction excluding queue time. A timeout before any observation or exhaustion of the hard deadline still returns 504.
-  - For H.264 FLV files of at least 512 MiB with a readable AVC header and first keyframe, each sample reads at most two 8 MiB windows and decodes a temporary single-keyframe FLV. Observations use presentation timestamps relative to the first keyframe. For FLV splits with a nonzero start time, the final media tag is checked before converting an absolute end timestamp to elapsed duration. Long GOPs or bitrate changes can cause misses. Other inputs use regular FFmpeg seeks.
+  - HTTP 200 with `partial: true` indicates missing observations or interrupted work. Increasing the interval alone sets `adaptive: true` and leaves `partial: false`. Both flags can be true. Matches can be missed and end times can be approximate. An empty partial result does not establish that no games occurred. `elapsed_sec` measures extraction excluding queue time. A timeout before any observation or exhaustion of the hard deadline still returns 504.
+  - For H.264 FLV files of at least 512 MiB with a readable AVC header and first keyframe, each sample reads at most two 8 MiB windows and decodes a temporary single-keyframe FLV. Observations use presentation timestamps relative to the first keyframe. For FLV splits with a nonzero start time, the final media tag is checked before converting an absolute end timestamp to elapsed duration. If decoding the opening frame fails, one extra 8 MiB window is allowed to find a replacement within the first 10 seconds. The retry shares the frame timeout and uses the replacement timestamp. Long GOPs or bitrate changes can cause misses. Other inputs use regular FFmpeg seeks.
   - `--workers` caps concurrent frame extractions per request. CPU affinity and cgroup CPU quotas can lower this cap. Each FFmpeg decoder, filter pipeline and encoder uses one thread.
+
+### Local extraction diagnostics
+
+The Sidecar response and local JSON include the following fields. The original interval is the requested `coarse_step_sec`.
+
+| Field | Meaning |
+| --- | --- |
+| `planned_samples` | Number of targets at the original interval, before adaptation |
+| `attempted_samples` | Coarse samples started, including failures and duplicates |
+| `successful_samples` | Distinct observations processed, including frames without a readable clock. Per-segment `sample_count` counts only observations in that cluster. |
+| `effective_step_sec` | Final coarse interval in seconds. Earlier batches may use shorter intervals. |
+| `partial_reasons` | Unique reasons in first-occurrence order, empty if complete |
+| `stage_timings` | Seconds for `probe`, `coarse_scan`, `refinement` and `hud`. Within the scan, `frame_extraction` sums worker time and `ocr` includes image loading and HUD checks. These overlap and should not be added to the scan total. |
+
+Coarse reasons are `coarse_budget_exhausted` (no affordable next sample), `coarse_scan_timeout`, `coarse_ocr_timeout`, `coarse_frame_failed`, `coarse_duplicate_timestamp` and `coarse_circuit_breaker`. Later deadlines produce `refinement_timeout` or `hud_timeout`. Skipped videos have zero samples and no effective interval.
+
+`vodmark serve` writes an `extract_summary` JSON record to stderr for each returned extraction, including queue and request times, segment and HUD counts, and diagnostics. Timeouts before a result log `extract_timeout`. Summaries omit file paths and image data. A failed FFmpeg call logs `ffmpeg_failure` with the timeout or exit status and a short error excerpt. A successful opening-frame retry logs `frame_recovered` with the actual timestamp.
 
 Docker deployment (bind loopback only, or communicate over an internal Compose network without exposing port 8090 publicly; pass `--allowed-dir /rec` to restrict readable video paths):
 

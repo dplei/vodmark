@@ -35,6 +35,7 @@ class SparseFLV:
     duration: int
     config: bytes
     origin_ms: int
+    first_end: int
 
     @classmethod
     def open(cls, path: Path, duration: int) -> SparseFLV | None:
@@ -48,7 +49,19 @@ class SparseFLV:
         first = next(_tags(head, 1), None)
         if not config or not first or config[0] >= first[0]:
             return None
-        return cls(path, path.stat().st_size, duration, config[2], first[1])
+        return cls(path, path.stat().st_size, duration, config[2], first[1], first[0] + len(first[2]))
+
+    def next_keyframe(self, dest: Path) -> int | None:
+        """Try one more bounded window after an undecodable opening keyframe."""
+        with self.path.open("rb") as stream:
+            stream.seek(self.first_end)
+            data = stream.read(_WINDOW)
+        for _, pts, tag in _tags(data, 1):
+            ts = round((pts - self.origin_ms) / 1000)
+            if 0 < ts < self.duration and ts <= 10:
+                dest.write_bytes(_HEADER + self.config + tag)
+                return ts
+        return None
 
     def sample(self, target: int, dest: Path) -> int | None:
         # Correct the byte estimate once for variable bitrate. Never label a

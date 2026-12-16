@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import signal
@@ -18,6 +19,8 @@ __all__ = [
     "probe_duration",
     "terminate_active_subprocesses",
 ]
+
+diagnostics_logger = logging.getLogger("vodmark.extraction")
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
@@ -189,24 +192,33 @@ def extract_frame(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         start_new_session=True,
     )
     if not _register_or_cancel(proc, cancel_event):
         return False
     try:
         try:
-            proc.communicate(timeout=timeout_sec)
+            _, stderr = proc.communicate(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
             _kill_process_group(proc)
             try:
                 proc.communicate(timeout=2.0)
             except Exception:
                 pass
+            diagnostics_logger.info("ffmpeg_failure sample=%s timeout_sec=%.3f", Path(out_path).stem, timeout_sec)
             return False
     finally:
         with _ACTIVE_PROCS_LOCK:
             _ACTIVE_PROCS.discard(proc)
     if cancel_event is not None and cancel_event.is_set():
         return False
-    return proc.returncode == 0 and Path(out_path).exists()
+    output = Path(out_path)
+    if proc.returncode == 0 and output.is_file() and output.stat().st_size:
+        return True
+    detail = (stderr or b"")[:512].decode("utf-8", errors="replace")
+    detail = detail.replace(str(video_path), "<input>").replace(str(out_path), "<output>")
+    diagnostics_logger.info(
+        "ffmpeg_failure sample=%s exit=%s detail=%r", output.stem, proc.returncode, detail or "no frame"
+    )
+    return False
