@@ -546,3 +546,45 @@ def test_cli_analyze_backward_compatible(
     monkeypatch.setattr("vodmark.cli.analyze_local_video", lambda *a, **kw: fake_res)
     assert main(["analyze", str(tmp_path / "demo.mp4"), "--format", "bilibili"]) == 0
     assert capsys.readouterr().out.strip() == "02:00 第1局 岩雀（至 25:00）"
+
+
+def test_clock_segment_refinement_ignores_post_game_green_hud(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video = tmp_path / "post_game_switch.mp4"
+    video.write_bytes(b"placeholder")
+
+    # Clock present at 360, 420, 480; after 480 the streamer switches to another game
+    # that still has a green bar (in_game=True) but NO top-right LoL clock.
+    clock_by_ts: dict[int, int | None] = {360: 60, 420: 120, 480: 180}
+
+    def fake_extract(
+        video_path: str | Path,
+        ts: int,
+        out_path: str | Path,
+        timeout_sec: float = 10.0,
+    ) -> bool:
+        img = Image.new("RGB", (320, 180), (20, 20, 30))
+        r = (ts // 256) % 256
+        g = ts % 256
+        for x in range(288, 320):
+            for y in range(0, 11):
+                img.putpixel((x, y), (r, g, 0))
+        if 300 <= ts <= 600:
+            for x in range(120, 180):
+                for y in range(164, 174):
+                    img.putpixel((x, y), (20, 200, 30))
+        img.save(out_path, format="PNG")
+        return True
+
+    monkeypatch.setattr("vodmark.sources.local.probe_duration", lambda p, timeout_sec=10.0: 900)
+    monkeypatch.setattr("vodmark.sources.local.extract_frame", fake_extract)
+
+    res = extract_local_video(
+        video,
+        config=PipelineConfig(coarse_step_sec=60, min_duration_sec=600, max_workers=2),
+        ocr_backend=_FakeClockOCR(clock_by_ts),
+    )
+    assert len(res.segments) == 1
+    assert res.segments[0].detection_method == "clock_ocr"
+    assert res.segments[0].end_sec == 480

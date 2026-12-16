@@ -163,6 +163,8 @@ def _refine_end_time(
     seg_idx: int,
     ocr: ClockOCR,
     timeout_sec: float,
+    *,
+    prefer_clock: bool = False,
     deadline: float | None = None,
     cancel_event: threading.Event | None = None,
 ) -> int:
@@ -187,8 +189,7 @@ def _refine_end_time(
             hi = mid
             continue
         with Image.open(frame_path) as img:
-            in_game = is_lol_hud_present(img)
-            if not in_game:
+            if prefer_clock:
                 clock = _read_clock_with_budget(
                     ocr,
                     crop_normalized(img, TOP_RIGHT_CLOCK_ROI),
@@ -196,6 +197,16 @@ def _refine_end_time(
                     "binary_search_refinement",
                 )
                 in_game = clock is not None
+            else:
+                in_game = is_lol_hud_present(img)
+                if not in_game:
+                    clock = _read_clock_with_budget(
+                        ocr,
+                        crop_normalized(img, TOP_RIGHT_CLOCK_ROI),
+                        deadline,
+                        "binary_search_refinement",
+                    )
+                    in_game = clock is not None
         if in_game:
             lo = mid
         else:
@@ -388,6 +399,7 @@ def analyze_local_video(
                 seg.index,
                 ocr,
                 cfg.frame_timeout_sec,
+                prefer_clock=(seg.detection_method == "clock_ocr"),
                 deadline=deadline,
                 cancel_event=cancel_event,
             )

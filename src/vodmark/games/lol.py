@@ -45,7 +45,12 @@ def crop_normalized(img: Image.Image, roi: tuple[float, float, float, float]) ->
 
 
 def is_lol_hud_present(img: Image.Image) -> bool:
-    """Fast pixel heuristic detecting the green HP bar / blue mana bar in bottom-center HUD."""
+    """Fast structural pixel heuristic detecting the LoL bottom-center HP/mana bar.
+
+    Checks both green/blue pixel ratios and basic spatial structure (a horizontal
+    green bar framed by dark/non-green HUD rows) to reject full-area green screens
+    such as card-game tablecloths, grass scenes, or scattered green foliage.
+    """
     crop = crop_normalized(img, BOTTOM_HP_BAR_ROI).convert("RGB")
     if crop.width > 120 or crop.height > 48:
         crop = crop.resize((110, 40), Image.Resampling.BILINEAR)
@@ -56,11 +61,26 @@ def is_lol_hud_present(img: Image.Image) -> bool:
     r = arr[:, :, 0]
     g = arr[:, :, 1]
     b = arr[:, :, 2]
-    green_px = int(np.count_nonzero((g > 100) & ((g - r) > 30) & ((g - b) > 25)))
-    blue_px = int(np.count_nonzero((b > 100) & ((b - r) > 35) & (g > 50)))
-    gr = green_px / total
-    br = blue_px / total
-    return gr > 0.015 or (gr > 0.008 and br > 0.01)
+    green_mask = (g > 100) & ((g - r) > 30) & ((g - b) > 25)
+    blue_mask = (b > 100) & ((b - r) > 35) & (g > 50)
+    dark_mask = (r < 90) & (g < 90) & (b < 90)
+
+    gr = float(np.count_nonzero(green_mask)) / total
+    br = float(np.count_nonzero(blue_mask)) / total
+    if not (gr > 0.015 or (gr > 0.008 and br > 0.01)):
+        return False
+    # Reject full-area green backgrounds (e.g. card-game felt tables or meadows).
+    if gr > 0.70:
+        return False
+
+    row_green_ratio = green_mask.mean(axis=1)
+    max_row_green = float(row_green_ratio.max())
+    non_green_row_fraction = float((row_green_ratio < 0.10).mean())
+    dark_ratio = float(np.count_nonzero(dark_mask)) / total
+
+    # LoL HP bar forms a horizontal band (>=10% of ROI width in at least one row)
+    # surrounded by non-green rows and dark HUD framing.
+    return max_row_green >= 0.10 and non_green_row_fraction >= 0.15 and dark_ratio >= 0.10
 
 
 def cluster_clock_observations(

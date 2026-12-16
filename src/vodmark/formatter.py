@@ -48,19 +48,22 @@ def format_identify_json(
     guesses: list[ChampionGuess],
     vlm_tokens: dict[str, int],
 ) -> str:
+    games_out: list[dict[str, object]] = []
+    for g in sorted(guesses, key=lambda item: item.index):
+        entry: dict[str, object] = {
+            "index": g.index,
+            "champion": g.champion_zh if g.is_lol else None,
+            "champion_en": g.champion_en if g.is_lol else None,
+        }
+        if not g.is_lol:
+            entry["is_lol"] = False
+        games_out.append(entry)
     payload = {
         "schema_version": SCHEMA_VERSION,
         "hud_image_path": hud_image_path,
         "game_count": game_count,
         "model": model,
-        "games": [
-            {
-                "index": g.index,
-                "champion": g.champion_zh,
-                "champion_en": g.champion_en,
-            }
-            for g in sorted(guesses, key=lambda item: item.index)
-        ],
+        "games": games_out,
         "vlm_tokens": vlm_tokens,
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -68,10 +71,11 @@ def format_identify_json(
 
 def format_identify_bilibili(guesses: list[ChampionGuess]) -> str:
     """Render standalone champion list without timestamps."""
-    if not guesses:
+    valid = [g for g in sorted(guesses, key=lambda item: item.index) if g.is_lol]
+    if not valid:
         return "# No champions identified"
     lines: list[str] = []
-    for g in sorted(guesses, key=lambda item: item.index):
+    for idx, g in enumerate(valid, start=1):
         name = g.champion_zh or g.champion_en or "未知"
-        lines.append(f"第{g.index}局 {name}")
+        lines.append(f"第{idx}局 {name}")
     return "\n".join(lines)

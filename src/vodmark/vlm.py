@@ -56,6 +56,7 @@ class ChampionGuess:
     index: int
     champion_zh: str | None
     champion_en: str | None
+    is_lol: bool = True
 
 
 def _encode_jpeg_data_url(image: Image.Image | bytes, quality: int = 85) -> str:
@@ -100,22 +101,35 @@ def backfill_champions(
     guesses: list[ChampionGuess],
     hud_strip_segment_indices: list[int] | None = None,
 ) -> None:
-    """Backfill champion names onto segments using hud_strip_segment_indices when available."""
+    """Backfill champion names onto segments and drop strips rejected as non-LoL."""
     seg_by_idx = {seg.index: seg for seg in segments}
-    if hud_strip_segment_indices:
-        for guess in guesses:
-            if 1 <= guess.index <= len(hud_strip_segment_indices):
-                target_seg_idx = hud_strip_segment_indices[guess.index - 1]
-                target = seg_by_idx.get(target_seg_idx)
-                if target is not None:
-                    target.champion = guess.champion_zh
-                    target.champion_en = guess.champion_en
-    else:
-        for guess in guesses:
-            target = seg_by_idx.get(guess.index)
-            if target is not None:
-                target.champion = guess.champion_zh
-                target.champion_en = guess.champion_en
+    rejected_seg_indices: set[int] = set()
+
+    def _resolve_target_idx(guess_index: int) -> int | None:
+        if hud_strip_segment_indices:
+            if 1 <= guess_index <= len(hud_strip_segment_indices):
+                return hud_strip_segment_indices[guess_index - 1]
+            return None
+        return guess_index
+
+    for guess in guesses:
+        target_seg_idx = _resolve_target_idx(guess.index)
+        if target_seg_idx is None:
+            continue
+        target = seg_by_idx.get(target_seg_idx)
+        if target is None:
+            continue
+        if not guess.is_lol:
+            rejected_seg_indices.add(target_seg_idx)
+            continue
+        target.champion = guess.champion_zh
+        target.champion_en = guess.champion_en
+
+    if rejected_seg_indices:
+        kept = [seg for seg in segments if seg.index not in rejected_seg_indices]
+        for new_idx, seg in enumerate(kept, start=1):
+            seg.index = new_idx
+        segments[:] = kept
 
 
 def identify_lol_champions(
@@ -126,12 +140,16 @@ def identify_lol_champions(
     """Identify League of Legends champions from a vertically stacked HUD strip image."""
     data_url = _encode_jpeg_data_url(stacked_hud)
     prompt = (
-        f"This image contains {game_count} League of Legends bottom HUD strips stacked vertically "
+        f"This image contains {game_count} candidate League of Legends bottom HUD strips stacked vertically "
         f"from top (index 1) to bottom (index {game_count}). "
-        "Identify the champion played in each strip primarily by the Passive + Q/W/E/R skill icons "
+        "For each strip, first determine whether it is genuinely a League of Legends player-POV in-game bottom HUD "
+        "(showing a single champion portrait + Passive/Q/W/E/R skill icons + HP/mana bar; "
+        "set is_lol to false for other games, desktop/chatting screens, or esports/spectator 10-player scoreboards). "
+        "If is_lol is true, identify the champion played primarily by the Passive + Q/W/E/R skill icons "
         "(because portraits may use skins). "
+        "If is_lol is false, set champion_zh and champion_en to null. "
         "Return ONLY valid JSON with no extra text: "
-        '{"games":[{"index":1,"champion_zh":"简中常用名","champion_en":"EnglishName"}]}'
+        '{"games":[{"index":1,"is_lol":true,"champion_zh":"简中常用名","champion_en":"EnglishName"}]}'
     )
 
     payload = {
@@ -201,11 +219,14 @@ def identify_lol_champions(
     for item in raw_games:
         if not isinstance(item, dict) or "index" not in item:
             continue
+        raw_is_lol = item.get("is_lol")
+        is_lol = True if raw_is_lol is None else bool(raw_is_lol)
         guesses.append(
             ChampionGuess(
                 index=int(item["index"]),
-                champion_zh=item.get("champion_zh"),
-                champion_en=item.get("champion_en"),
+                champion_zh=item.get("champion_zh") if is_lol else None,
+                champion_en=item.get("champion_en") if is_lol else None,
+                is_lol=is_lol,
             )
         )
 
