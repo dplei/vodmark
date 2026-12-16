@@ -63,6 +63,8 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository }}:latest
             ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: 打包镜像（导出 OCI 归档）
@@ -74,6 +76,8 @@ jobs:
           provenance: false
           sbom: false
           outputs: type=oci,dest=image.tar
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
       - uses: actions/upload-artifact@v4
         with:
