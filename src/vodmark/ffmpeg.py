@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -72,6 +73,28 @@ def _register_or_cancel(
         return True
 
 
+def _flv_duration(path: Path, start: float, reported: float) -> float:
+    # Live splits can retain the stream clock. Only subtract its origin when
+    # the final media tag confirms ffprobe returned the absolute end time.
+    if not 0 < start < reported:
+        return reported
+    with path.open("rb") as stream:
+        if stream.read(3) != b"FLV" or stream.seek(0, os.SEEK_END) < 28:
+            return reported
+        stream.seek(-4, os.SEEK_END)
+        size = int.from_bytes(stream.read(4), "big")
+        if not 11 < size <= stream.tell() - 17:
+            return reported
+        stream.seek(-size - 4, os.SEEK_END)
+        tag = stream.read(11)
+    if len(tag) != 11 or tag[0] not in (8, 9) or int.from_bytes(tag[1:4], "big") + 11 != size:
+        return reported
+    end = int.from_bytes(tag[7:8] + tag[4:7], "big") / 1000
+    if abs(reported - end) < min(1.0, start / 2):
+        return reported - start
+    return reported
+
+
 def probe_duration(
     video_path: str | Path,
     timeout_sec: float = 10.0,
@@ -87,9 +110,9 @@ def probe_duration(
         "-v",
         "error",
         "-show_entries",
-        "format=duration",
+        "format=start_time,duration",
         "-of",
-        "default=noprint_wrappers=1:nokey=1",
+        "json",
         str(video_path),
     ]
     proc = subprocess.Popen(
@@ -121,8 +144,13 @@ def probe_duration(
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed ({proc.returncode}): {(stderr or '').strip()}")
     try:
-        return int(float((stdout or "").strip()))
-    except ValueError as exc:
+        info = json.loads(stdout)["format"]
+        duration = float(info["duration"])
+        path = Path(video_path)
+        if path.suffix.lower() == ".flv" and info.get("start_time") not in (None, "N/A"):
+            duration = _flv_duration(path, float(info["start_time"]), duration)
+        return int(duration)
+    except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError(f"Unexpected ffprobe duration output: {stdout!r}") from exc
 
 
@@ -144,10 +172,13 @@ def extract_frame(
         "-y",
         "-v",
         "error",
+        "-threads", "1",
+        "-filter_threads", "1",
         "-ss",
         str(max(0, timestamp_sec)),
         "-i",
         str(video_path),
+        "-threads", "1",
         "-frames:v",
         "1",
         "-q:v",

@@ -7,7 +7,7 @@
 ## Core Design
 
 1. **0-Token Match Boundary Detection**
-   - **Local 1080p video (`local`)**: Coarse `ffmpeg` keyframe seeks (every 60–120s) + local ONNX OCR on the top-right game clock (`MM:SS`) → 1D clustering on `video_ts - game_clock` (exact start time with ~0s jitter) → binary search refinement for end time.
+   - **Local 1080p video (`local`)**: Adaptive keyframe sampling (initial interval 60–120s) + local ONNX OCR on the top-right game clock (`MM:SS`) → 1D clustering on `video_ts - game_clock` (exact start time with ~0s jitter) → binary search refinement for end time.
    - **Bilibili videoshot sprites (`bvid`)**: Downloads only the ~5 MB sprite sheets (`480×270`, 1 frame / 6s) and segments matches via bottom HUD pixel heuristics without downloading the video.
 2. **Ultra-Low-Token Champion Recognition (Optional)**
    - Crops the bottom-center HUD (portrait + passive/Q/W/E/R skill icons, which stay consistent across skins and resist webcam overlays).
@@ -35,7 +35,11 @@ uv run vodmark serve --host 127.0.0.1 --port 8090 --workers 2 --max-concurrency 
 
 Endpoints:
 - `GET /health` → `200 OK` `{"status": "ok", "version": "0.1.0"}`
-- `POST /v1/extract` → accepts `{video_path, game="lol", min_duration_sec=600, coarse_step_sec=120, timeout_sec=45, max_hud_bytes=100000}` and returns `schema_version`, `game`, `duration_sec`, `skipped`, `skip_reason`, `segments`, `hud_strip_segment_indices`, and `hud_jpeg_base64`.
+- `POST /v1/extract` → accepts `{video_path, game="lol", min_duration_sec=600, coarse_step_sec=120, timeout_sec=45, max_hud_bytes=100000}` and returns `schema_version`, `game`, `duration_sec`, `partial`, `elapsed_sec`, `skipped`, `skip_reason`, `segments`, `hud_strip_segment_indices`, and `hud_jpeg_base64`.
+  - A 40s budget reserves 8s for refinement and finalization. Optional frame work stops at 35s to leave room for in-flight OCR, cached HUD assembly and output. The first and last scheduled samples are processed first. Each batch uses measured decoding and OCR time to adjust the remaining spacing.
+  - HTTP 200 with `partial: true` indicates reduced sampling, lost samples or interrupted refinement/HUD retries. Matches can be missed and end times can be approximate. An empty partial result does not establish that no games occurred. `elapsed_sec` measures extraction excluding queue time. A timeout before any observation or exhaustion of the hard deadline still returns 504.
+  - For H.264 FLV files of at least 512 MiB with a readable AVC header and first keyframe, each sample reads at most two 8 MiB windows and decodes a temporary single-keyframe FLV. Observations use presentation timestamps relative to the first keyframe. For FLV splits with a nonzero start time, the final media tag is checked before converting an absolute end timestamp to elapsed duration. Long GOPs or bitrate changes can cause misses. Other inputs use regular FFmpeg seeks.
+  - `--workers` caps concurrent frame extractions per request. CPU affinity and cgroup CPU quotas can lower this cap. Each FFmpeg decoder, filter pipeline and encoder uses one thread.
 
 Docker deployment (bind loopback only, or communicate over an internal Compose network without exposing port 8090 publicly; pass `--allowed-dir /rec` to restrict readable video paths):
 

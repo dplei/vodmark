@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import tempfile
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image
@@ -31,6 +32,7 @@ from vodmark.models import (
     validate_game,
 )
 from vodmark.ocr import ClockOCR, RapidClockOCR
+from vodmark.sources.flv import SparseFLV
 from vodmark.vlm import VLMConfig, backfill_champions, identify_lol_champions
 
 logger = logging.getLogger(__name__)
@@ -155,6 +157,33 @@ def _build_hud_candidate_timestamps(seg: GameSegment, duration: int) -> list[int
     return candidates
 
 
+def _sample_frame(
+    path: Path,
+    target: int,
+    out: Path,
+    sparse: SparseFLV | None,
+    deadline: float | None,
+    timeout_sec: float,
+    cancel_event: threading.Event | None,
+) -> int | None:
+    _check_cancelled(cancel_event, "frame_sampling")
+    _check_deadline(deadline, "frame_sampling")
+    ts = target
+    if sparse:
+        path = out.with_suffix(".flv")
+        actual = sparse.sample(target, path)
+        if actual is None:
+            return None
+        ts = actual
+    timeout = _remaining_budget(deadline, timeout_sec, "frame_sampling")
+    ok = _call_extract_frame(
+        path, 0 if sparse else ts, out, timeout_sec=timeout, cancel_event=cancel_event
+    )
+    _check_cancelled(cancel_event, "frame_sampling")
+    _check_deadline(deadline, "frame_sampling")
+    return ts if ok else None
+
+
 def _refine_end_time(
     video_path: Path,
     last_ts: int,
@@ -164,30 +193,27 @@ def _refine_end_time(
     ocr: ClockOCR,
     timeout_sec: float,
     *,
+    sparse: SparseFLV | None = None,
     prefer_clock: bool = False,
     deadline: float | None = None,
     cancel_event: threading.Event | None = None,
 ) -> int:
     lo = last_ts
     hi = upper_ts
-    if hi - lo <= 2:
-        return lo
     for iteration in range(6):
-        _check_cancelled(cancel_event, "binary_search_refinement")
-        call_timeout = _remaining_budget(deadline, timeout_sec, "binary_search_refinement")
+        if hi - lo <= 2:
+            break
         mid = (lo + hi) // 2
         frame_path = tmp_dir / f"bin_{seg_idx}_{iteration}.jpg"
-        if not _call_extract_frame(
-            video_path,
-            mid,
-            frame_path,
-            timeout_sec=call_timeout,
-            cancel_event=cancel_event,
-        ):
-            _check_cancelled(cancel_event, "binary_search_refinement")
-            _check_deadline(deadline, "binary_search_refinement")
+        actual = _sample_frame(
+            video_path, mid, frame_path, sparse, deadline, timeout_sec, cancel_event
+        )
+        if actual is None:
             hi = mid
             continue
+        if not lo < actual < hi:
+            break
+        mid = actual
         with Image.open(frame_path) as img:
             if prefer_clock:
                 clock = _read_clock_with_budget(
@@ -212,6 +238,109 @@ def _refine_end_time(
         else:
             hi = mid
     return lo
+
+
+def _worker_limit(requested: int, root: Path = Path("/sys/fs/cgroup")) -> int:
+    limit = min(requested, os.cpu_count() or 1)
+    if hasattr(os, "sched_getaffinity"):
+        limit = min(limit, len(os.sched_getaffinity(0)))
+    try:
+        if (root / "cpu.max").is_file():
+            quota, period = (root / "cpu.max").read_text().split()
+        else:
+            quota = (root / "cpu/cpu.cfs_quota_us").read_text()
+            period = (root / "cpu/cpu.cfs_period_us").read_text()
+        if quota != "max" and int(quota) > 0 and int(period) > 0:
+            limit = min(limit, int(quota) // int(period))
+    except (OSError, ValueError):
+        pass
+    return max(1, limit)
+
+
+def _coarse_scan(
+    path: Path,
+    duration: int,
+    cfg: PipelineConfig,
+    tmp_dir: Path,
+    ocr: ClockOCR,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    sparse: SparseFLV | None,
+) -> tuple[list[FrameObservation], dict[int, Path], bool, int]:
+    workers = _worker_limit(cfg.max_workers)
+    observations = []
+    frames = {}
+    seen = set()
+    partial = False
+    failures = 0
+    step = cfg.coarse_step_sec
+    targets = range(0, duration, step)
+
+    def grab(target: int) -> tuple[int, Path] | None:
+        out = tmp_dir / f"f_{target}.jpg"
+        ts = _sample_frame(path, target, out, sparse, deadline, cfg.frame_timeout_sec, cancel_event)
+        return (ts, out) if ts is not None else None
+
+    if not targets:
+        return [], {}, False, step
+
+    # Probe both ends first. Recompute affordable spacing after each batch,
+    # counting serial OCR as well as parallel decoding against the budget.
+    pending = [targets[0], targets[-1]] if len(targets) > 1 else list(targets)
+    cursor = 0
+    started = time.monotonic()
+    attempted = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            while pending or cursor + step < targets[-1]:
+                _check_cancelled(cancel_event, "coarse_scan")
+                _check_deadline(deadline, "coarse_scan")
+                if not pending:
+                    if deadline is not None:
+                        now = time.monotonic()
+                        cost = max(1e-6, (now - started) / attempted)
+                        slots = int((deadline - now) / (cost * 1.15))
+                        if slots < 1:
+                            partial = True
+                            break
+                        span = targets[-1] - cursor
+                        step = max(step, math.ceil(span / (slots + 1)))
+                        partial |= step > cfg.coarse_step_sec
+                    stop = min(targets[-1], cursor + (workers + 1) * step)
+                    pending = list(range(cursor + step, stop, step))
+                    cursor = pending[-1]
+                batch, pending = pending[:workers], pending[workers:]
+                for item in pool.map(grab, batch):
+                    attempted += 1
+                    _check_cancelled(cancel_event, "coarse_scan")
+                    _check_deadline(deadline, "coarse_scan")
+                    if item is None:
+                        partial = True
+                        failures += 1
+                        if failures >= _MAX_CONSECUTIVE_COARSE_FAILURES:
+                            logger.warning("Coarse scan circuit breaker tripped on %s", path)
+                            return observations, frames, True, step
+                        continue
+                    failures = 0
+                    ts, frame = item
+                    if ts in seen:
+                        partial = True
+                        continue
+                    seen.add(ts)
+                    with Image.open(frame) as img:
+                        hud = is_lol_hud_present(img)
+                        clock = _read_clock_with_budget(
+                            ocr, crop_normalized(img, TOP_RIGHT_CLOCK_ROI), deadline, "clock_ocr"
+                        )
+                    if hud:
+                        frames[ts] = frame
+                    observations.append(FrameObservation(ts, clock[0] if clock else None, hud))
+        except ExtractionTimeoutError:
+            _check_cancelled(cancel_event, "coarse_scan")
+            if not observations:
+                raise
+            partial = True
+    return observations, frames, partial, step
 
 
 def analyze_local_video(
@@ -268,109 +397,21 @@ def analyze_local_video(
     _check_cancelled(cancel_event, "ocr_init")
     _check_deadline(deadline, "ocr_init")
     ocr = ocr_backend or RapidClockOCR()
-    timestamps = list(range(0, duration, cfg.coarse_step_sec))
+    # ONNX inference cannot be interrupted once started. Keep a separate
+    # margin for its overrun, cached HUD assembly and HTTP serialization.
+    reserve = min(8.0, cfg.total_timeout_sec * 0.2)
+    scan_deadline = deadline - reserve if deadline is not None else None
+    finish_deadline = deadline - reserve * 5 / 8 if deadline is not None else None
+    sparse = SparseFLV.open(path, duration)
 
     with tempfile.TemporaryDirectory(prefix="vodmark_") as tmp:
         tmp_dir = Path(tmp)
-
-        # 1. Parallel coarse keyframe extraction with global deadline & failure circuit breaker
-        abort_event = threading.Event()
-        state_lock = threading.Lock()
-        consecutive_failures = 0
-        timeout_triggered = False
-
-        def _grab(ts: int) -> tuple[int, Path | None]:
-            nonlocal consecutive_failures, timeout_triggered
-            if abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
-                abort_event.set()
-                return ts, None
-            if deadline is not None:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    with state_lock:
-                        timeout_triggered = True
-                    abort_event.set()
-                    return ts, None
-                call_timeout = min(cfg.frame_timeout_sec, rem)
-            else:
-                call_timeout = cfg.frame_timeout_sec
-
-            out = tmp_dir / f"f_{ts}.jpg"
-            ok = _call_extract_frame(
-                path,
-                ts,
-                out,
-                timeout_sec=call_timeout,
-                cancel_event=cancel_event,
-            )
-            if cancel_event is not None and cancel_event.is_set():
-                abort_event.set()
-                return ts, None
-            with state_lock:
-                if ok:
-                    consecutive_failures = 0
-                else:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        timeout_triggered = True
-                        abort_event.set()
-                    else:
-                        consecutive_failures += 1
-                        if consecutive_failures >= _MAX_CONSECUTIVE_COARSE_FAILURES:
-                            logger.warning(
-                                "Coarse scan circuit breaker tripped after %d consecutive frame failures on %s",
-                                consecutive_failures,
-                                path,
-                            )
-                            abort_event.set()
-            return ts, out if ok else None
-
-        extracted: list[tuple[int, Path | None]] = []
-        with ThreadPoolExecutor(max_workers=max(1, cfg.max_workers)) as pool:
-            futures: list[Future[tuple[int, Path | None]]] = [
-                pool.submit(_grab, ts) for ts in timestamps
-            ]
-            for fut in as_completed(futures):
-                if fut.cancelled():
-                    continue
-                extracted.append(fut.result())
-                if abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
-                    abort_event.set()
-                    for pending in futures:
-                        pending.cancel()
-
+        observations, coarse_in_game_frames, partial, step = _coarse_scan(
+            path, duration, cfg, tmp_dir, ocr, scan_deadline, cancel_event, sparse
+        )
+        observations.sort(key=lambda obs: obs.ts)
         _check_cancelled(cancel_event, "coarse_scan")
-        if timeout_triggered:
-            raise ExtractionTimeoutError(
-                f"Extraction timed out during coarse scan after {cfg.total_timeout_sec}s."
-            )
         _check_deadline(deadline, "coarse_scan")
-        extracted.sort(key=lambda item: item[0])
-
-        # 2. Clock OCR + HUD presence check
-        observations: list[FrameObservation] = []
-        coarse_in_game_frames: dict[int, Path] = {}
-        for ts, frame_path in extracted:
-            _check_cancelled(cancel_event, "clock_ocr")
-            _check_deadline(deadline, "clock_ocr")
-            if frame_path is None:
-                continue
-            with Image.open(frame_path) as img:
-                hud = is_lol_hud_present(img)
-                clock = _read_clock_with_budget(
-                    ocr,
-                    crop_normalized(img, TOP_RIGHT_CLOCK_ROI),
-                    deadline,
-                    "clock_ocr",
-                )
-                if hud:
-                    coarse_in_game_frames[ts] = frame_path
-                observations.append(
-                    FrameObservation(
-                        ts=ts,
-                        clock_sec=clock[0] if clock else None,
-                        hud_in_game=hud,
-                    )
-                )
 
         # 3. Cluster clock observations (fallback to HUD heuristic if clock is occluded)
         segments: list[GameSegment] = cluster_clock_observations(
@@ -390,19 +431,24 @@ def analyze_local_video(
         # 4. Binary search refinement for each match's end timestamp
         for seg in segments:
             _check_cancelled(cancel_event, "binary_search_refinement")
-            upper = min(duration - 1, seg.end_sec + cfg.coarse_step_sec)
-            seg.end_sec = _refine_end_time(
-                path,
-                seg.end_sec,
-                upper,
-                tmp_dir,
-                seg.index,
-                ocr,
-                cfg.frame_timeout_sec,
-                prefer_clock=(seg.detection_method == "clock_ocr"),
-                deadline=deadline,
-                cancel_event=cancel_event,
-            )
+            try:
+                upper = min(duration - 1, seg.end_sec + step)
+                seg.end_sec = _refine_end_time(
+                    path,
+                    seg.end_sec,
+                    upper,
+                    tmp_dir,
+                    seg.index,
+                    ocr,
+                    cfg.frame_timeout_sec,
+                    sparse=sparse,
+                    prefer_clock=(seg.detection_method == "clock_ocr"),
+                    deadline=finish_deadline,
+                    cancel_event=cancel_event,
+                )
+            except ExtractionTimeoutError:
+                partial = True
+                break
             seg.continues_to_next_part = (duration - seg.end_sec) <= 15
 
         # 5. Crop 1080p HUD strips (validated) & optionally identify champions in 1 VLM call
@@ -435,19 +481,16 @@ def analyze_local_video(
                 candidates = _build_hud_candidate_timestamps(seg, duration)
                 for attempt_idx, cand_ts in enumerate(candidates):
                     _check_cancelled(cancel_event, "hud_extraction")
-                    call_timeout = _remaining_budget(
-                        deadline, cfg.frame_timeout_sec, "hud_extraction"
-                    )
                     frame_path = tmp_dir / f"hud_{seg.index}_{attempt_idx}.jpg"
-                    if not _call_extract_frame(
-                        path,
-                        cand_ts,
-                        frame_path,
-                        timeout_sec=call_timeout,
-                        cancel_event=cancel_event,
-                    ):
-                        _check_cancelled(cancel_event, "hud_extraction")
-                        _check_deadline(deadline, "hud_extraction")
+                    try:
+                        actual = _sample_frame(
+                            path, cand_ts, frame_path, sparse, finish_deadline,
+                            cfg.frame_timeout_sec, cancel_event,
+                        )
+                    except ExtractionTimeoutError:
+                        partial = True
+                        break
+                    if actual is None or not seg.start_sec <= actual <= seg.end_sec:
                         continue
                     with Image.open(frame_path) as img:
                         if is_lol_hud_present(img):
@@ -478,6 +521,7 @@ def analyze_local_video(
         duration_sec=duration,
         game=cfg.game,
         elapsed_sec=round(time.monotonic() - t0, 2),
+        partial=partial,
         vlm_tokens=vlm_tokens,
         hud_image_path=hud_path_out,
         hud_strips_count=hud_strips_count,

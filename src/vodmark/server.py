@@ -293,6 +293,8 @@ class VodmarkRequestHandler(BaseHTTPRequestHandler):
                     "schema_version": result.schema_version,
                     "game": result.game,
                     "duration_sec": result.duration_sec,
+                    "partial": result.partial,
+                    "elapsed_sec": result.elapsed_sec,
                     "skipped": result.skipped,
                     "skip_reason": result.skip_reason,
                     "segments": [

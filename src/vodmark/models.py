@@ -95,6 +95,7 @@ class AnalysisResult:
     hud_strips_count: int = 0
     hud_strip_segment_indices: list[int] = field(default_factory=list)
     segments: list[GameSegment] = field(default_factory=list)
+    partial: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -115,6 +116,7 @@ class AnalysisResult:
             duration_sec=int(data["duration_sec"]),
             game=str(data.get("game", "lol")),
             schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
+            partial=bool(data.get("partial", False)),
             skipped=bool(data.get("skipped", False)),
             skip_reason=data.get("skip_reason"),
             elapsed_sec=float(data.get("elapsed_sec", 0.0)),

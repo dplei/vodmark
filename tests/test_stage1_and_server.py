@@ -478,6 +478,8 @@ def test_sidecar_http_server_endpoints_and_concurrency(tmp_path: Path) -> None:
         assert data["schema_version"] == SCHEMA_VERSION
         assert data["game"] == "lol"
         assert data["duration_sec"] == 3600
+        assert data["partial"] is False
+        assert data["elapsed_sec"] >= 0
         assert data["skipped"] is False
         assert data["hud_strip_segment_indices"] == [1]
         assert isinstance(data["hud_jpeg_base64"], str)
@@ -1211,3 +1213,167 @@ def test_compute_hud_target_ts_prefers_midgame_post_lv6() -> None:
     # Very short boundary segment: midpoint
     seg_short = GameSegment(index=5, start_sec=100, end_sec=160)
     assert _compute_hud_target_ts(seg_short, duration=200) == 130
+
+
+def test_budgeted_scan_spreads_samples_and_keeps_hud(tmp_path, monkeypatch):
+    from vodmark.sources import local
+
+    video = tmp_path / "slow.mp4"
+    video.touch()
+    now = 0.0
+    samples = []
+
+    def grab(path, ts, out, timeout_sec):
+        nonlocal now
+        if out.name.startswith("bin_"):
+            now += timeout_sec
+            return False
+        samples.append(ts)
+        now += min(2, timeout_sec)
+        if timeout_sec < 2:
+            return False
+        _make_frame(out, ts, in_game=True)
+        return True
+
+    monkeypatch.setattr(local, "probe_duration", lambda *a, **kw: 3599)
+    monkeypatch.setattr(local, "extract_frame", grab)
+    monkeypatch.setattr(local, "time", type("Clock", (), {"monotonic": lambda: now}))
+    result = extract_local_video(
+        video, PipelineConfig(coarse_step_sec=120, max_workers=1, total_timeout_sec=40),
+        out_dir=tmp_path, ocr_backend=_FakeClockOCR({i: i for i in range(3600)}),
+    )
+    assert result.partial and now < 40
+    assert 2 <= len(samples) < 30 and max(samples) >= 3300
+    assert result.segments[0].sample_count == len(samples)
+    assert result.hud_strips_count == 1
+    assert AnalysisResult.from_dict(result.to_dict()).partial
+
+
+def test_cgroup_worker_limit(tmp_path, monkeypatch):
+    from vodmark.sources.local import _worker_limit
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(4)), raising=False)
+    cpu = tmp_path / "cpu"
+    cpu.mkdir()
+    (cpu / "cpu.cfs_quota_us").write_text("50000")
+    (cpu / "cpu.cfs_period_us").write_text("100000")
+    assert _worker_limit(2, tmp_path) == 1
+    (tmp_path / "cpu.max").write_text("100000 100000")
+    assert _worker_limit(2, tmp_path) == 1
+    (tmp_path / "cpu.max").write_text("max 100000")
+    assert _worker_limit(8, tmp_path) == 4
+
+
+def test_soft_stop_during_coarse_scan_keeps_completed_observations(tmp_path, monkeypatch):
+    from vodmark.sources import local
+
+    video = tmp_path / "stall.mp4"
+    video.touch()
+    now = 0.0
+
+    def grab(path, ts, out, timeout_sec):
+        nonlocal now
+        if ts in (0, 840):
+            _make_frame(out, ts, in_game=True)
+            return True
+        now += timeout_sec
+        return False
+
+    monkeypatch.setattr(local, "probe_duration", lambda *a, **kw: 900)
+    monkeypatch.setattr(local, "extract_frame", grab)
+    monkeypatch.setattr(local, "time", type("Clock", (), {"monotonic": lambda: now}))
+    result = extract_local_video(
+        video, PipelineConfig(max_workers=1, total_timeout_sec=10),
+        out_dir=tmp_path, ocr_backend=_FakeClockOCR({0: 0, 840: 840}),
+    )
+    assert result.partial and 8 <= now < 10
+    assert result.segments[0].sample_count == 2
+    assert result.hud_strip_segment_indices == [1]
+    assert (tmp_path / "hud.jpg").is_file()
+
+
+def test_sparse_flv_decodes_actual_keyframe(tmp_path, monkeypatch):
+    import shutil
+    from vodmark.sources import flv
+    from vodmark.ffmpeg import extract_frame
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg unavailable")
+    encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], timeout=5)
+    if b"libx264 " not in encoders:
+        pytest.skip("libx264 unavailable")
+    video = tmp_path / "sample.flv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=5",
+         "-t", "30", "-c:v", "libx264", "-preset", "ultrafast", "-g", "10",
+         "-flvflags", "no_duration_filesize", str(video)],
+        check=True, timeout=10,
+    )
+    monkeypatch.setattr(flv, "_MIN_SIZE", 1)
+    monkeypatch.setattr(flv, "_WINDOW", video.stat().st_size // 4)
+    reader = flv.SparseFLV.open(video, 30)
+    assert reader is not None
+    mini = tmp_path / "key.flv"
+    assert reader.sample(25, mini) in (24, 26)
+    assert mini.stat().st_size < video.stat().st_size // 10
+    assert extract_frame(mini, 0, tmp_path / "key.jpg")
+
+
+@pytest.mark.parametrize("reported", [8757.692, 1392.243])
+def test_flv_duration_distinguishes_end_timestamp_from_span(tmp_path, monkeypatch, reported):
+    from vodmark import ffmpeg
+
+    video = tmp_path / "offset.flv"
+    end = 8757692
+    tag = b"\x09\x00\x00\x01" + end.to_bytes(4, "big")[1:] + b"\0\0\0\0\x17"
+    video.write_bytes(b"FLV\x01\x01\0\0\0\x09\0\0\0\0" + tag + len(tag).to_bytes(4, "big"))
+
+    class Probe:
+        returncode = 0
+
+        def __init__(self, cmd, **kwargs):
+            self.cmd = cmd
+
+        def communicate(self, timeout):
+            if "json" in self.cmd:
+                return json.dumps({"format": {"duration": str(reported), "start_time": "7365.449"}}), ""
+            return str(reported), ""
+
+    monkeypatch.setattr(ffmpeg, "_require_binary", lambda name: name)
+    monkeypatch.setattr(ffmpeg.subprocess, "Popen", Probe)
+    assert ffmpeg.probe_duration(video) == 1392
+
+
+def test_refinement_leaves_time_for_non_interruptible_ocr(tmp_path, monkeypatch):
+    from vodmark.sources import local
+
+    video = tmp_path / "clock.mp4"
+    video.touch()
+    now = 0.0
+
+    class SlowClock:
+        def read_clock(self, crop):
+            nonlocal now
+            now += 3.1
+            return _FakeClockOCR({0: 0, 600: 600}).read_clock(crop)
+
+    def grab(path, ts, out, timeout_sec):
+        nonlocal now
+        if out.name.startswith("bin_"):
+            now += min(30.9, timeout_sec)
+            if timeout_sec <= 30.9:
+                return False
+        _make_frame(out, ts, in_game=True)
+        return True
+
+    monkeypatch.setattr(local, "probe_duration", lambda *a, **kw: 900)
+    monkeypatch.setattr(local, "extract_frame", grab)
+    monkeypatch.setattr(local, "time", type("Clock", (), {"monotonic": lambda: now}))
+    result = extract_local_video(
+        video, PipelineConfig(coarse_step_sec=600, max_workers=1, total_timeout_sec=40,
+                              frame_timeout_sec=40),
+        out_dir=tmp_path, ocr_backend=SlowClock(),
+    )
+    assert result.partial and now <= 35
+    assert result.hud_strip_segment_indices == [1]

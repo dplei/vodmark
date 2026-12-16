@@ -147,7 +147,7 @@ def test_ffmpeg_and_ffprobe_enforce_safe_subprocess_flags(
         def communicate(self, timeout: float | None = None) -> tuple[str | None, str | None]:
             calls[-1]["timeouts"].append(timeout)
             if "ffprobe" in self.cmd[0]:
-                return "1800.5\n", ""
+                return '{"format":{"duration":"1800.5","start_time":"0"}}', ""
             Path(self.cmd[-1]).write_bytes(b"fake-jpg")
             return None, None
 
