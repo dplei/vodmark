@@ -203,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 4) Co-located Sidecar HTTP server
     p_serve = sub.add_parser(
         "serve",
-        help="Run the local Sidecar HTTP service (GET /health, POST /v1/extract).",
+        help="Run the local Sidecar HTTP service (GET /health, POST /v1/extract, POST /v2/extract).",
     )
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_serve.add_argument("--port", type=int, default=8090, help="Bind port (default: 8090).")
@@ -217,12 +217,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-concurrency",
         type=int,
         default=2,
-        help="Maximum concurrent /v1/extract requests (default: 2).",
+        help="Maximum concurrent extraction requests (default: 2).",
     )
     p_serve.add_argument(
         "--allowed-dir",
         default=None,
-        help="Optional root directory restricting readable video_path values.",
+        help="Root directory restricting readable video_path values (required for /v2/extract).",
     )
     return parser
 

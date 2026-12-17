@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from vodmark.ffmpeg import DurationProbeError, extract_frame, probe_duration
+from vodmark.ffmpeg import DurationProbeError, PinnedMediaInput, extract_frame, probe_duration
 from vodmark.games.lol import (
     BOTTOM_HUD_STRIP_ROI,
     TOP_RIGHT_CLOCK_ROI,
@@ -101,7 +101,7 @@ def _check_cancelled(cancel_event: threading.Event | None, stage: str) -> None:
 
 
 def _call_probe_duration(
-    video_path: Path,
+    video_path: Path | PinnedMediaInput,
     *,
     timeout_sec: float,
     cancel_event: threading.Event | None,
@@ -112,13 +112,25 @@ def _call_probe_duration(
 
 
 def _call_extract_frame(
-    video_path: Path,
+    video_path: Path | PinnedMediaInput,
     timestamp_sec: int,
     out_path: Path,
     *,
     timeout_sec: float,
     cancel_event: threading.Event | None,
+    restrict_input: bool = False,
+    input_format: str | None = None,
 ) -> bool:
+    if restrict_input or input_format is not None:
+        return extract_frame(
+            video_path,
+            timestamp_sec,
+            out_path,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+            restrict_input=restrict_input,
+            input_format=input_format,
+        )
     if cancel_event is not None:
         return extract_frame(
             video_path,
@@ -197,7 +209,7 @@ def _build_hud_candidate_timestamps(seg: GameSegment, duration: int) -> list[int
 
 
 def _sample_frame(
-    path: Path,
+    path: Path | PinnedMediaInput,
     target: int,
     out: Path,
     sparse: SparseFLV | None,
@@ -209,29 +221,46 @@ def _sample_frame(
     _check_deadline(deadline, "frame_sampling")
     started = time.monotonic()
     ts = target
+    is_pinned = isinstance(path, PinnedMediaInput)
+    sample_input: Path | PinnedMediaInput = path
     if sparse:
-        path = out.with_suffix(".flv")
-        actual = sparse.sample(target, path)
+        sample_input = out.with_suffix(".flv")
+        actual = sparse.sample(target, sample_input)
         if actual is None:
             diagnostics_logger.info("frame_miss sample=%s target_sec=%d reason=no_keyframe", out.stem, target)
             return None
         ts = actual
     timeout = _remaining_budget(deadline, timeout_sec, "frame_sampling")
     ok = _call_extract_frame(
-        path, 0 if sparse else ts, out, timeout_sec=timeout, cancel_event=cancel_event
+        sample_input,
+        0 if sparse else ts,
+        out,
+        timeout_sec=timeout,
+        cancel_event=cancel_event,
+        restrict_input=bool(sparse and is_pinned),
+        input_format="flv" if (sparse and is_pinned) else None,
     )
     _check_cancelled(cancel_event, "frame_sampling")
     _check_deadline(deadline, "frame_sampling")
     if not ok and sparse and target == 0 and time.monotonic() < started + timeout_sec:
         # A tag marked as a keyframe may still be unusable in isolation.
         # Share the first attempt's deadline and keep the replacement's real PTS.
-        replacement = sparse.next_keyframe(path)
+        assert isinstance(sample_input, Path)
+        replacement = sparse.next_keyframe(sample_input)
         remaining = started + timeout_sec - time.monotonic()
         if replacement is not None and remaining > 0:
             _check_cancelled(cancel_event, "frame_sampling")
             timeout = _remaining_budget(deadline, remaining, "frame_sampling")
             out.unlink(missing_ok=True)
-            ok = _call_extract_frame(path, 0, out, timeout_sec=timeout, cancel_event=cancel_event)
+            ok = _call_extract_frame(
+                sample_input,
+                0,
+                out,
+                timeout_sec=timeout,
+                cancel_event=cancel_event,
+                restrict_input=is_pinned,
+                input_format="flv" if is_pinned else None,
+            )
             _check_cancelled(cancel_event, "frame_sampling")
             _check_deadline(deadline, "frame_sampling")
             ts = replacement
@@ -493,7 +522,7 @@ def _coarse_scan(
 
 
 def analyze_local_video(
-    video_path: str | Path,
+    video_path: str | Path | PinnedMediaInput,
     config: PipelineConfig | None = None,
     *,
     ocr_backend: ClockOCR | None = None,
@@ -506,9 +535,15 @@ def analyze_local_video(
     validate_pipeline_config(cfg)
     _check_cancelled(cancel_event, "init")
 
-    path = Path(video_path).expanduser().resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"Video file not found: {path}")
+    path: Path | PinnedMediaInput
+    if isinstance(video_path, PinnedMediaInput):
+        path = video_path
+        source_str = ""
+    else:
+        path = Path(video_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Video file not found: {path}")
+        source_str = str(path)
 
     t0 = time.monotonic()
     deadline = (t0 + cfg.total_timeout_sec) if cfg.total_timeout_sec > 0 else None
@@ -535,7 +570,7 @@ def analyze_local_video(
     if not isinstance(duration, int) or isinstance(duration, bool) or duration <= 0:
         raise DurationProbeError(f"duration_probe_failed: non-positive duration {duration!r}")
 
-    result = AnalysisResult(source=str(path), source_type="local", duration_sec=duration, game=cfg.game)
+    result = AnalysisResult(source=source_str, source_type="local", duration_sec=duration, game=cfg.game)
     timings = result.stage_timings
     timings["probe"] = round(time.monotonic() - t0, 3)
     is_short_clip = duration < cfg.min_duration_sec
@@ -844,7 +879,7 @@ def analyze_local_video(
 
 
 def extract_local_video(
-    video_path: str | Path,
+    video_path: str | Path | PinnedMediaInput,
     config: PipelineConfig | None = None,
     *,
     out_dir: str | Path | None = None,

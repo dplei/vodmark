@@ -7,7 +7,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from vodmark.models import ExtractionCancelledError
 
@@ -324,23 +324,23 @@ def _has_clock_reset(tags: list[_ParsedTag], track: int) -> bool:
     return False
 
 
+def _is_pinned(obj: Any) -> bool:
+    return hasattr(obj, "pread") and hasattr(obj, "size") and hasattr(obj, "container_format")
+
+
 def scan_flv_timing(
-    path: str | Path,
+    path: str | Path | Any,
     *,
     cancel_event: threading.Event | None = None,
     deadline: float | None = None,
 ) -> FLVTimingScan:
     """Bounded head/tail FLV scan (<= 8 MiB head + <= 8 MiB tail, <= 16 MiB total)."""
     _check_scan_control(cancel_event, deadline)
-    file_path = Path(path)
-    if not file_path.is_file():
-        return FLVTimingScan(is_flv=False, anomaly="not_found")
-    file_size = file_path.stat().st_size
-    if file_size < 13:
-        return FLVTimingScan(is_flv=False, anomaly="invalid_header")
-
-    with file_path.open("rb") as stream:
-        head = stream.read(min(file_size, _WINDOW))
+    if _is_pinned(path):
+        file_size = int(path.size)
+        if file_size < 13:
+            return FLVTimingScan(is_flv=False, anomaly="invalid_header")
+        head = path.pread(min(file_size, _WINDOW), 0)
         if len(head) < 13 or head[:3] != b"FLV" or head[3] != 1:
             return FLVTimingScan(is_flv=False, anomaly="invalid_header")
         data_offset = int.from_bytes(head[5:9], "big")
@@ -349,15 +349,40 @@ def scan_flv_timing(
         if int.from_bytes(head[data_offset : data_offset + 4], "big") != 0:
             return FLVTimingScan(is_flv=False, anomaly="invalid_header")
         first_tag_offset = data_offset + 4
-
         if file_size <= _WINDOW:
             tail = head
             tail_base = 0
         else:
             _check_scan_control(cancel_event, deadline)
             tail_base = file_size - _WINDOW
-            stream.seek(tail_base)
-            tail = stream.read(_WINDOW)
+            tail = path.pread(_WINDOW, tail_base)
+    else:
+        file_path = Path(path)
+        if not file_path.is_file():
+            return FLVTimingScan(is_flv=False, anomaly="not_found")
+        file_size = file_path.stat().st_size
+        if file_size < 13:
+            return FLVTimingScan(is_flv=False, anomaly="invalid_header")
+
+        with file_path.open("rb") as stream:
+            head = stream.read(min(file_size, _WINDOW))
+            if len(head) < 13 or head[:3] != b"FLV" or head[3] != 1:
+                return FLVTimingScan(is_flv=False, anomaly="invalid_header")
+            data_offset = int.from_bytes(head[5:9], "big")
+            if data_offset < 9 or data_offset + 4 > len(head):
+                return FLVTimingScan(is_flv=False, anomaly="invalid_header")
+            if int.from_bytes(head[data_offset : data_offset + 4], "big") != 0:
+                return FLVTimingScan(is_flv=False, anomaly="invalid_header")
+            first_tag_offset = data_offset + 4
+
+            if file_size <= _WINDOW:
+                tail = head
+                tail_base = 0
+            else:
+                _check_scan_control(cancel_event, deadline)
+                tail_base = file_size - _WINDOW
+                stream.seek(tail_base)
+                tail = stream.read(_WINDOW)
 
     full_coverage = file_size <= 2 * _WINDOW
     head_tags = _scan_head_tags(head, first_tag_offset, cancel_event, deadline)
@@ -501,7 +526,7 @@ def _tags(data: bytes, packet_type: int):
 
 @dataclass(frozen=True)
 class SparseFLV:
-    path: Path
+    path: Any
     size: int
     duration: int
     config: bytes
@@ -509,16 +534,24 @@ class SparseFLV:
     first_end: int
 
     @classmethod
-    def open_with_reason(cls, path: Path, duration: int) -> tuple[SparseFLV | None, str | None]:
+    def open_with_reason(cls, path: Path | Any, duration: int) -> tuple[SparseFLV | None, str | None]:
         if not duration or duration <= 0:
             return None, "no_duration"
-        if path.suffix.lower() != ".flv":
-            return None, "not_flv"
-        size = path.stat().st_size
-        if size < _MIN_SIZE:
-            return None, "below_min_size"
-        with path.open("rb") as stream:
-            head = stream.read(_WINDOW)
+        if _is_pinned(path):
+            if path.container_format() != "flv":
+                return None, "not_flv"
+            size = int(path.size)
+            if size < _MIN_SIZE:
+                return None, "below_min_size"
+            head = path.pread(_WINDOW, 0)
+        else:
+            if path.suffix.lower() != ".flv":
+                return None, "not_flv"
+            size = path.stat().st_size
+            if size < _MIN_SIZE:
+                return None, "below_min_size"
+            with path.open("rb") as stream:
+                head = stream.read(_WINDOW)
         if not head.startswith(b"FLV"):
             return None, "invalid_header"
         config = next(_tags(head, 0), None)
@@ -530,15 +563,20 @@ class SparseFLV:
         return cls(path, size, duration, config[2], first[1], first[0] + len(first[2])), None
 
     @classmethod
-    def open(cls, path: Path, duration: int) -> SparseFLV | None:
+    def open(cls, path: Path | Any, duration: int) -> SparseFLV | None:
         reader, _ = cls.open_with_reason(path, duration)
         return reader
 
+    def _read_at(self, offset: int, length: int) -> bytes:
+        if _is_pinned(self.path):
+            return self.path.pread(length, offset)
+        with self.path.open("rb") as stream:
+            stream.seek(offset)
+            return stream.read(length)
+
     def next_keyframe(self, dest: Path) -> int | None:
         """Try one more bounded window after an undecodable opening keyframe."""
-        with self.path.open("rb") as stream:
-            stream.seek(self.first_end)
-            data = stream.read(_WINDOW)
+        data = self._read_at(self.first_end, _WINDOW)
         for _, pts, tag in _tags(data, 1):
             ts = round((pts - self.origin_ms) / 1000)
             if 0 < ts < self.duration and ts <= 10:
@@ -552,22 +590,20 @@ class SparseFLV:
         rate = self.size / self.duration
         offset = int(rate * target)
         best = None
-        with self.path.open("rb") as stream:
-            for _ in range(2):
-                base = max(0, min(self.size - _WINDOW, offset - _WINDOW // 2))
-                stream.seek(base)
-                data = stream.read(_WINDOW)
-                for pos, pts, tag in _tags(data, 1):
-                    ts = round((pts - self.origin_ms) / 1000)
-                    if 0 <= ts < self.duration and (
-                        best is None or abs(ts - target) < abs(best[0] - target)
-                    ):
-                        best = ts, tag
-                        offset = base + pos + int(rate * (target - ts))
-                if best and abs(best[0] - target) <= 5:
-                    break
-                if not best:
-                    offset = base + _WINDOW + _WINDOW // 2 - 1024**2
+        for _ in range(2):
+            base = max(0, min(self.size - _WINDOW, offset - _WINDOW // 2))
+            data = self._read_at(base, _WINDOW)
+            for pos, pts, tag in _tags(data, 1):
+                ts = round((pts - self.origin_ms) / 1000)
+                if 0 <= ts < self.duration and (
+                    best is None or abs(ts - target) < abs(best[0] - target)
+                ):
+                    best = ts, tag
+                    offset = base + pos + int(rate * (target - ts))
+            if best and abs(best[0] - target) <= 5:
+                break
+            if not best:
+                offset = base + _WINDOW + _WINDOW // 2 - 1024**2
         if best is None:
             return None
         dest.write_bytes(_HEADER + self.config + best[1])
