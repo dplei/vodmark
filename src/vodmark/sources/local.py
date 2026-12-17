@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from vodmark.ffmpeg import extract_frame, probe_duration
+from vodmark.ffmpeg import DurationProbeError, extract_frame, probe_duration
 from vodmark.games.lol import (
     BOTTOM_HUD_STRIP_ROI,
     TOP_RIGHT_CLOCK_ROI,
@@ -423,6 +423,9 @@ def analyze_local_video(
         raise
     _check_cancelled(cancel_event, "probe_duration")
     _check_deadline(deadline, "probe_duration")
+
+    if not isinstance(duration, int) or isinstance(duration, bool) or duration <= 0:
+        raise DurationProbeError(f"duration_probe_failed: non-positive duration {duration!r}")
 
     result = AnalysisResult(source=str(path), source_type="local", duration_sec=duration, game=cfg.game)
     timings = result.stage_timings

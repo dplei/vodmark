@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import signal
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from vodmark.models import ExtractionCancelledError, ExtractionTimeoutError
+from vodmark.sources.flv import scan_flv_timing
 
 __all__ = [
+    "DurationProbeError",
     "ExtractionCancelledError",
     "ExtractionTimeoutError",
     "extract_frame",
@@ -20,7 +24,12 @@ __all__ = [
     "terminate_active_subprocesses",
 ]
 
+logger = logging.getLogger(__name__)
 diagnostics_logger = logging.getLogger("vodmark.extraction")
+
+
+class DurationProbeError(RuntimeError):
+    """Raised when video duration cannot be reliably determined."""
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
@@ -76,26 +85,124 @@ def _register_or_cancel(
         return True
 
 
-def _flv_duration(path: Path, start: float, reported: float) -> float:
-    # Live splits can retain the stream clock. Only subtract its origin when
-    # the final media tag confirms ffprobe returned the absolute end time.
-    if not 0 < start < reported:
-        return reported
-    with path.open("rb") as stream:
-        if stream.read(3) != b"FLV" or stream.seek(0, os.SEEK_END) < 28:
-            return reported
-        stream.seek(-4, os.SEEK_END)
-        size = int.from_bytes(stream.read(4), "big")
-        if not 11 < size <= stream.tell() - 17:
-            return reported
-        stream.seek(-size - 4, os.SEEK_END)
-        tag = stream.read(11)
-    if len(tag) != 11 or tag[0] not in (8, 9) or int.from_bytes(tag[1:4], "big") + 11 != size:
-        return reported
-    end = int.from_bytes(tag[7:8] + tag[4:7], "big") / 1000
-    if abs(reported - end) < min(1.0, start / 2):
-        return reported - start
-    return reported
+def _parse_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _require_positive_int_duration(duration: float, detail: str) -> int:
+    if not math.isfinite(duration) or duration <= 0 or int(duration) <= 0:
+        raise DurationProbeError(f"duration_probe_failed: {detail}")
+    return int(duration)
+
+
+def _resolve_flv_duration(
+    path: Path,
+    *,
+    reported_duration: float | None,
+    reported_start: float | None,
+    raw_duration: Any,
+    raw_start: Any,
+    probe_error: str | None,
+    cancel_event: threading.Event | None,
+    deadline: float | None,
+) -> int:
+    scan = scan_flv_timing(path, cancel_event=cancel_event, deadline=deadline)
+    probe_valid = (
+        probe_error is None
+        and reported_duration is not None
+        and math.isfinite(reported_duration)
+        and reported_duration > 0
+    )
+
+    if not probe_valid:
+        if scan.span_sec is not None and int(scan.span_sec) > 0:
+            # ponytail: a 4x bitrate ratio only rejects mid-file clock resets that leave
+            # under ~25% of the content; bounded head/tail reads cannot see earlier resets.
+            if not scan.full_coverage:
+                span_ms = (
+                    (scan.last_ts_ms - scan.first_ts_ms)
+                    if scan.last_ts_ms is not None and scan.first_ts_ms is not None
+                    else int(scan.span_sec * 1000)
+                )
+                implied_rate = (
+                    (scan.file_size / span_ms)
+                    if scan.file_size is not None and span_ms > 0
+                    else None
+                )
+                if (
+                    scan.ref_bytes_per_ms is None
+                    or scan.ref_bytes_per_ms <= 0
+                    or implied_rate is None
+                    or implied_rate > scan.ref_bytes_per_ms * 4.0
+                ):
+                    detail = probe_error or f"invalid ffprobe duration {raw_duration!r}"
+                    raise DurationProbeError(
+                        f"duration_probe_failed: {detail}; flv_scan=implausible_span"
+                    )
+            logger.warning(
+                "duration_recovered_from=flv_bounded_scan reported=%r start_time=%r recovered_sec=%.3f",
+                raw_duration,
+                raw_start,
+                scan.span_sec,
+            )
+            return int(scan.span_sec)
+        detail = probe_error or f"invalid ffprobe duration {raw_duration!r}"
+        raise DurationProbeError(
+            f"duration_probe_failed: {detail}; flv_scan={scan.anomaly or 'unavailable'}"
+        )
+
+    assert reported_duration is not None
+    if scan.span_sec is not None:
+        scan_span = scan.span_sec
+        tol = min(10.0, max(2.0, 0.01 * max(reported_duration, scan_span)))
+        if abs(reported_duration - scan_span) <= tol:
+            return _require_positive_int_duration(
+                reported_duration, f"non-positive duration {reported_duration!r}"
+            )
+        scan_end = (scan.last_ts_ms / 1000.0) if scan.last_ts_ms is not None else None
+        if reported_start is not None and 0 < reported_start < reported_duration:
+            end_tol = max(2.0, min(10.0, reported_start / 2.0))
+            if (scan_end is not None and abs(reported_duration - scan_end) <= end_tol) or abs(
+                (reported_duration - reported_start) - scan_span
+            ) <= tol:
+                adjusted = reported_duration - max(reported_start or 0.0, 0.0)
+                return _require_positive_int_duration(
+                    adjusted, f"non-positive adjusted duration {adjusted!r}"
+                )
+        elif scan.first_ts_ms is not None and scan.first_ts_ms > 0 and scan_end is not None:
+            end_tol = max(2.0, min(10.0, (scan.first_ts_ms / 1000.0) / 2.0))
+            if abs(reported_duration - scan_end) <= end_tol:
+                adjusted = reported_duration - max(reported_start or 0.0, 0.0)
+                return _require_positive_int_duration(
+                    adjusted, f"non-positive adjusted duration {adjusted!r}"
+                )
+        raise DurationProbeError(
+            f"duration_probe_failed: conflict between ffprobe ({reported_duration:.3f}s) "
+            f"and flv bounded scan ({scan_span:.3f}s)"
+        )
+
+    if scan.anomaly == "single_timestamp" and scan.last_ts_ms is not None:
+        if reported_start is not None and 0 < reported_start < reported_duration:
+            end = scan.last_ts_ms / 1000.0
+            if abs(reported_duration - end) < min(1.0, reported_start / 2.0):
+                return _require_positive_int_duration(
+                    reported_duration - reported_start,
+                    f"non-positive adjusted duration {reported_duration - reported_start!r}",
+                )
+        return _require_positive_int_duration(
+            reported_duration, f"non-positive duration {reported_duration!r}"
+        )
+
+    raise DurationProbeError(
+        f"duration_probe_failed: flv bounded scan anomaly={scan.anomaly!r} "
+        f"(ffprobe={reported_duration:.3f}s)"
+    )
 
 
 def probe_duration(
@@ -104,9 +211,10 @@ def probe_duration(
     *,
     cancel_event: threading.Event | None = None,
 ) -> int:
-    """Return video duration in whole seconds via ffprobe."""
+    """Return video duration in whole seconds via ffprobe (with bounded FLV recovery)."""
     if cancel_event is not None and cancel_event.is_set():
         raise ExtractionCancelledError("ffprobe cancelled before start.")
+    deadline = (time.monotonic() + timeout_sec) if timeout_sec > 0 else None
     ffprobe = _require_binary("ffprobe")
     cmd = [
         ffprobe,
@@ -144,17 +252,51 @@ def probe_duration(
 
     if cancel_event is not None and cancel_event.is_set():
         raise ExtractionCancelledError("ffprobe cancelled during execution.")
+
+    path = Path(video_path)
+    is_flv = path.suffix.lower() == ".flv"
+
+    probe_error: str | None = None
+    raw_duration: Any = None
+    raw_start: Any = None
+    reported_duration: float | None = None
+    reported_start: float | None = None
+
     if proc.returncode != 0:
-        raise RuntimeError(f"ffprobe failed ({proc.returncode}): {(stderr or '').strip()}")
-    try:
-        info = json.loads(stdout)["format"]
-        duration = float(info["duration"])
-        path = Path(video_path)
-        if path.suffix.lower() == ".flv" and info.get("start_time") not in (None, "N/A"):
-            duration = _flv_duration(path, float(info["start_time"]), duration)
-        return int(duration)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError(f"Unexpected ffprobe duration output: {stdout!r}") from exc
+        probe_error = f"ffprobe failed ({proc.returncode}): {(stderr or '').strip()}"
+    else:
+        try:
+            info = json.loads(stdout)["format"]
+            if not isinstance(info, dict):
+                raise TypeError("format entry is not a dict")
+            raw_duration = info.get("duration")
+            raw_start = info.get("start_time")
+            reported_duration = _parse_finite_float(raw_duration)
+            reported_start = _parse_finite_float(raw_start)
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            probe_error = f"Unexpected ffprobe duration output: {stdout!r}"
+
+    if is_flv:
+        return _resolve_flv_duration(
+            path,
+            reported_duration=reported_duration,
+            reported_start=reported_start,
+            raw_duration=raw_duration,
+            raw_start=raw_start,
+            probe_error=probe_error,
+            cancel_event=cancel_event,
+            deadline=deadline,
+        )
+
+    if probe_error is not None:
+        raise DurationProbeError(f"duration_probe_failed: {probe_error}")
+    if reported_duration is None:
+        raise DurationProbeError(
+            f"duration_probe_failed: invalid ffprobe duration {raw_duration!r}"
+        )
+    return _require_positive_int_duration(
+        reported_duration, f"non-positive ffprobe duration {raw_duration!r}"
+    )
 
 
 def extract_frame(
