@@ -96,6 +96,10 @@ def features(a):
     return a / np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 60)
 
 
+def accepts_match(first, second, slots):
+    return bool(first >= 0.78 and first - second >= 0.12 and (slots >= 0.68).sum() >= 3)
+
+
 def match(index, templates, strip):
     width, height = strip.size
     best = np.zeros(len(index.ids), np.float32)
@@ -151,11 +155,7 @@ def match(index, templates, strip):
                     best[h], slots[h] = values[i], scores[i]
     order = best.argsort()[::-1]
     first, second = order[:2]
-    accepted = bool(
-        best[first] >= 0.78
-        and best[first] - best[second] >= 0.12
-        and (slots[first] >= 0.68).sum() >= 3
-    )
+    accepted = accepts_match(best[first], best[second], slots[first])
     return [
         {
             "champion_en": index.ids[i],
@@ -168,14 +168,25 @@ def match(index, templates, strip):
     ], accepted
 
 
-def identify(index, jpeg, count):
+def decode_hud(jpeg, count):
     if type(count) is not int or not 1 <= count <= 12:
         raise ValueError("invalid strip count")
     with Image.open(io.BytesIO(jpeg), formats=["JPEG"]) as im:
         w, h = im.size
         if w > 2048 or h * w > 6000000 or not 0.12 <= h / count / w <= 0.65:
             raise ValueError("invalid HUD dimensions")
-        hud = im.convert("RGB")
+        if h < count:
+            raise ValueError("empty HUD row")
+        return im.convert("RGB")
+
+
+def identify(index, jpeg, count):
+    return identify_hud(index, decode_hud(jpeg, count), count)
+
+
+def identify_hud(index, hud, count, *, include_all_misses=False):
+    """Match validated RGB pixels. Preserve the v1 fallback shape by default."""
+    w, h = hud.size
     templates = np.stack([features(index.icons[:, i]) for i in range(4)])
     games, remaining, rows, missing = [], [], [], []
     for i in range(count):
@@ -188,7 +199,7 @@ def identify(index, jpeg, count):
             remaining.append(i + 1)
             missing.append(strip)
     result = dict(version=index.version, games=games, remaining=remaining, rows=rows)
-    if games and missing:
+    if missing and (games or include_all_misses):
         combined = Image.new("RGB", (w, sum(s.height for s in missing)))
         y = 0
         for s in missing:

@@ -25,8 +25,9 @@ MAX_HUD_ROWS = 12
 MAX_HUD_JPEG_BYTES = 512 * 1024
 MAX_V2_RESPONSE_BYTES = 700 * 1024
 
-_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-_ALLOWED_DETECTION_METHODS = frozenset({"clock_ocr", "hud_fallback", "hud"})
+_MAX_JSON_DEPTH = 16
+_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}\Z")
+_ALLOWED_DETECTION_METHODS = frozenset({"clock_ocr", "hud_heuristic", "hud_fallback", "hud"})
 _ALLOWED_STAGE_TIMING_KEYS = frozenset(
     {"probe", "coarse_scan", "frame_extraction", "ocr", "refinement", "hud"}
 )
@@ -37,6 +38,46 @@ _DEGRADE_LADDER: tuple[tuple[int, int], ...] = (
     (600, 55),
     (480, 45),
 )
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("Duplicate JSON key.")
+        obj[k] = v
+    return obj
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError("Non-finite JSON constant not allowed.")
+
+
+def _check_json_depth(obj: Any, depth: int = 0) -> None:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise ValueError("Non-finite JSON number.")
+    if depth > _MAX_JSON_DEPTH:
+        raise ValueError("JSON nesting depth exceeded.")
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _check_json_depth(v, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            _check_json_depth(v, depth + 1)
+
+
+def parse_strict_json(raw_body: bytes) -> Any:
+    text = raw_body.decode("utf-8")
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite_constant,
+        )
+    except RecursionError:
+        raise ValueError("JSON nesting depth exceeded.") from None
+    _check_json_depth(parsed)
+    return parsed
 
 
 def _is_finite_number(val: Any) -> bool:

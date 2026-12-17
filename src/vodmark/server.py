@@ -21,6 +21,7 @@ from vodmark.contract import (
     build_v2_extraction_response,
     encode_v2_json,
     make_v2_extraction_response,
+    parse_strict_json,
 )
 from vodmark.ffmpeg import (
     DurationProbeError,
@@ -48,7 +49,6 @@ diagnostics_logger = logging.getLogger("vodmark.extraction")
 _MAX_REQUEST_BODY_BYTES = 64 * 1024
 _MAX_VIDEO_PATH_CHARS = 4096
 _MAX_PROFILE_CHARS = 64
-_MAX_JSON_DEPTH = 16
 _HARD_CANCEL_GRACE_SEC = 2.0
 _TOO_MANY_CONNECTIONS_BODY = b'{"error":"Too many connections"}'
 _TOO_MANY_CONNECTIONS_RESPONSE = (
@@ -74,44 +74,6 @@ def _is_int(val: Any) -> bool:
 
 def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in obj:
-            raise ValueError("Duplicate JSON key.")
-        obj[k] = v
-    return obj
-
-
-def _reject_non_finite_constant(token: str) -> Any:
-    raise ValueError("Non-finite JSON constant not allowed.")
-
-
-def _check_json_depth(obj: Any, depth: int = 0) -> None:
-    if depth > _MAX_JSON_DEPTH:
-        raise ValueError("JSON nesting depth exceeded.")
-    if isinstance(obj, dict):
-        for v in obj.values():
-            _check_json_depth(v, depth + 1)
-    elif isinstance(obj, list):
-        for v in obj:
-            _check_json_depth(v, depth + 1)
-
-
-def _parse_strict_json(raw_body: bytes) -> Any:
-    text = raw_body.decode("utf-8")
-    try:
-        parsed = json.loads(
-            text,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_finite_constant,
-        )
-    except RecursionError:
-        raise ValueError("JSON nesting depth exceeded.") from None
-    _check_json_depth(parsed)
-    return parsed
 
 
 def _parse_extract_request(payload: Any) -> dict[str, Any]:
@@ -656,7 +618,7 @@ class VodmarkRequestHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                parsed = _parse_strict_json(raw_body)
+                parsed = parse_strict_json(raw_body)
                 raw_video_path, profile = _parse_v2_extract_request(parsed)
             except UnicodeDecodeError:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Request body must be valid UTF-8."})
