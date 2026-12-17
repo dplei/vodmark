@@ -76,6 +76,7 @@ class PipelineConfig:
     enable_vlm: bool = False
     save_hud_path: str | None = None
     max_hud_bytes: int = 100_000
+    v2: bool = False
 
 
 @dataclass
@@ -105,11 +106,17 @@ class AnalysisResult:
     stage_timings: dict[str, float] = field(default_factory=dict)
     sparse_flv: bool = False
     sparse_fallback_reason: str | None = None
+    excluded_reasons: list[str] = field(default_factory=list)
+    failure_reason: str | None = None
 
     def mark_partial(self, reason: str) -> None:
         self.partial = True
         if reason not in self.partial_reasons:
             self.partial_reasons.append(reason)
+
+    def record_exclusion(self, reason: str) -> None:
+        if reason not in self.excluded_reasons:
+            self.excluded_reasons.append(reason)
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -124,6 +131,8 @@ class AnalysisResult:
             "elapsed_sec": self.elapsed_sec,
             "sparse_flv": self.sparse_flv,
             "sparse_fallback_reason": self.sparse_fallback_reason,
+            "excluded_reasons": self.excluded_reasons,
+            "failure_reason": self.failure_reason,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -155,6 +164,8 @@ class AnalysisResult:
             stage_timings=dict(data.get("stage_timings") or {}),
             sparse_flv=bool(data.get("sparse_flv", False)),
             sparse_fallback_reason=data.get("sparse_fallback_reason"),
+            excluded_reasons=list(data.get("excluded_reasons") or []),
+            failure_reason=data.get("failure_reason"),
             skipped=bool(data.get("skipped", False)),
             skip_reason=data.get("skip_reason"),
             elapsed_sec=float(data.get("elapsed_sec", 0.0)),
