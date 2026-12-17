@@ -103,6 +103,8 @@ class AnalysisResult:
     successful_samples: int = 0
     effective_step_sec: int = 0
     stage_timings: dict[str, float] = field(default_factory=dict)
+    sparse_flv: bool = False
+    sparse_fallback_reason: str | None = None
 
     def mark_partial(self, reason: str) -> None:
         self.partial = True
@@ -120,6 +122,8 @@ class AnalysisResult:
             "effective_step_sec": self.effective_step_sec,
             "stage_timings": self.stage_timings,
             "elapsed_sec": self.elapsed_sec,
+            "sparse_flv": self.sparse_flv,
+            "sparse_fallback_reason": self.sparse_fallback_reason,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -149,6 +153,8 @@ class AnalysisResult:
             successful_samples=int(data.get("successful_samples", 0)),
             effective_step_sec=int(data.get("effective_step_sec", 0)),
             stage_timings=dict(data.get("stage_timings") or {}),
+            sparse_flv=bool(data.get("sparse_flv", False)),
+            sparse_fallback_reason=data.get("sparse_fallback_reason"),
             skipped=bool(data.get("skipped", False)),
             skip_reason=data.get("skip_reason"),
             elapsed_sec=float(data.get("elapsed_sec", 0.0)),

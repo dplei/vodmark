@@ -534,6 +534,36 @@ def test_probe_duration_late_video_start_relative_clock_not_shortened(
     assert result.skip_reason is None
 
 
+def test_probe_duration_late_video_start_zeroed_tail_ffprobe_zero_recovers_605(
+    tmp_path: Path, monkeypatch
+):
+    """1A follow-up: Video starts ~8s after audio + zeroed final PreviousTagSize + ffprobe=0 -> 605s."""
+    parts = [
+        FLV_HEADER,
+        _script_tag(0),
+        _aac_seq_header(0),
+        _aac_frame(0),
+        _aac_frame(1000),
+        _avc_seq_header(8_023),
+        _avc_frame(8_023),
+        _avc_frame(9_023),
+        _aac_frame(604_000),
+        _avc_frame(604_000),
+        _avc_frame(604_990),
+        _aac_frame(605_023),
+    ]
+    raw = b"".join(parts)
+    video = tmp_path / "late_video_zeroed_tail.flv"
+    video.write_bytes(_mutate_flv(raw, "zero_last_prev_tag_size"))
+
+    _mock_ffprobe(
+        monkeypatch,
+        json.dumps({"format": {"duration": "0.000000", "start_time": "0.000000"}}),
+    )
+
+    assert ffmpeg.probe_duration(video) == 605
+
+
 def _write_large_sparse_flv(
     dest: Path,
     *,
@@ -743,3 +773,30 @@ def test_real_ffprobe_integration_six_repro_cases(tmp_path: Path):
             assert raw_dur == 0.0
             # Confirm probe_duration recovers ~3600s on all 6 cases
             assert ffmpeg.probe_duration(mutated_path) == 3600
+
+
+@pytest.mark.parametrize("jump_ms", [3_000_000, 3_001_000])
+def test_probe_duration_audio_forward_jump_does_not_inflate_recovery(
+    tmp_path: Path, monkeypatch, jump_ms: int
+):
+    """A forward-jumping secondary track must not stretch the recovered span."""
+    parts = [
+        FLV_HEADER,
+        _script_tag(0),
+        _aac_seq_header(0),
+        _avc_seq_header(0),
+        _avc_frame(0),
+        _aac_frame(0),
+        _avc_frame(1000),
+        _avc_frame(600_000),
+        _aac_frame(600_500),
+        _avc_frame(601_000),
+        _aac_frame(jump_ms),
+    ]
+    video = tmp_path / "audio_jump.flv"
+    video.write_bytes(_mutate_flv(b"".join(parts), "zero_last_prev_tag_size"))
+    _mock_ffprobe(
+        monkeypatch,
+        json.dumps({"format": {"duration": "0.000000", "start_time": "0.000000"}}),
+    )
+    assert ffmpeg.probe_duration(video) == 601

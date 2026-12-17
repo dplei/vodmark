@@ -33,6 +33,7 @@ class DurationProbeError(RuntimeError):
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
+_CANCEL_POLL_INTERVAL_SEC = 0.05
 
 
 def _require_binary(name: str) -> str:
@@ -65,6 +66,50 @@ def terminate_active_subprocesses() -> int:
     return len(procs)
 
 
+def _reap_process(proc: subprocess.Popen[Any]) -> None:
+    """Kill proc's process group and reap it to avoid zombie processes."""
+    _kill_process_group(proc)
+    try:
+        proc.communicate(timeout=2.0)
+    except Exception:
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def _wait_process(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout_sec: float,
+    cancel_event: threading.Event | None,
+    label: str,
+) -> tuple[Any, Any]:
+    """Wait for proc with short-interval cancel_event polling."""
+    if cancel_event is None:
+        return proc.communicate(timeout=timeout_sec)
+
+    deadline = (time.monotonic() + timeout_sec) if timeout_sec is not None else None
+    while True:
+        if cancel_event.is_set():
+            _reap_process(proc)
+            raise ExtractionCancelledError(f"{label} cancelled during execution.")
+        step = _CANCEL_POLL_INTERVAL_SEC
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(getattr(proc, "args", label), timeout_sec)
+            step = min(step, remaining)
+        try:
+            return proc.communicate(timeout=step)
+        except subprocess.TimeoutExpired:
+            if cancel_event.is_set():
+                _reap_process(proc)
+                raise ExtractionCancelledError(f"{label} cancelled during execution.")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+
+
 def _register_or_cancel(
     proc: subprocess.Popen[Any],
     cancel_event: threading.Event | None,
@@ -75,11 +120,7 @@ def _register_or_cancel(
     """
     with _ACTIVE_PROCS_LOCK:
         if cancel_event is not None and cancel_event.is_set():
-            _kill_process_group(proc)
-            try:
-                proc.communicate(timeout=2.0)
-            except Exception:
-                pass
+            _reap_process(proc)
             return False
         _ACTIVE_PROCS.add(proc)
         return True
@@ -121,15 +162,25 @@ def _resolve_flv_duration(
     )
 
     if not probe_valid:
-        if scan.span_sec is not None and int(scan.span_sec) > 0:
+        recovery_span = (
+            scan.media_span_sec
+            if scan.media_span_sec is not None and scan.media_span_sec > 0
+            else scan.span_sec
+        )
+        if recovery_span is not None and int(recovery_span) > 0:
             # ponytail: a 4x bitrate ratio only rejects mid-file clock resets that leave
             # under ~25% of the content; bounded head/tail reads cannot see earlier resets.
             if not scan.full_coverage:
-                span_ms = (
-                    (scan.last_ts_ms - scan.first_ts_ms)
-                    if scan.last_ts_ms is not None and scan.first_ts_ms is not None
-                    else int(scan.span_sec * 1000)
-                )
+                if (
+                    scan.media_span_sec is not None
+                    and scan.media_last_ts_ms is not None
+                    and scan.media_first_ts_ms is not None
+                ):
+                    span_ms = scan.media_last_ts_ms - scan.media_first_ts_ms
+                elif scan.last_ts_ms is not None and scan.first_ts_ms is not None:
+                    span_ms = scan.last_ts_ms - scan.first_ts_ms
+                else:
+                    span_ms = int(recovery_span * 1000)
                 implied_rate = (
                     (scan.file_size / span_ms)
                     if scan.file_size is not None and span_ms > 0
@@ -149,9 +200,9 @@ def _resolve_flv_duration(
                 "duration_recovered_from=flv_bounded_scan reported=%r start_time=%r recovered_sec=%.3f",
                 raw_duration,
                 raw_start,
-                scan.span_sec,
+                recovery_span,
             )
-            return int(scan.span_sec)
+            return int(recovery_span)
         detail = probe_error or f"invalid ffprobe duration {raw_duration!r}"
         raise DurationProbeError(
             f"duration_probe_failed: {detail}; flv_scan={scan.anomaly or 'unavailable'}"
@@ -238,13 +289,14 @@ def probe_duration(
         raise ExtractionCancelledError("ffprobe cancelled during startup.")
     try:
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_sec)
+            stdout, stderr = _wait_process(
+                proc,
+                timeout_sec=timeout_sec,
+                cancel_event=cancel_event,
+                label="ffprobe",
+            )
         except subprocess.TimeoutExpired as exc:
-            _kill_process_group(proc)
-            try:
-                proc.communicate(timeout=2.0)
-            except Exception:
-                pass
+            _reap_process(proc)
             raise RuntimeError(f"ffprobe timed out after {timeout_sec}s: {video_path}") from exc
     finally:
         with _ACTIVE_PROCS_LOCK:
@@ -338,23 +390,24 @@ def extract_frame(
         start_new_session=True,
     )
     if not _register_or_cancel(proc, cancel_event):
-        return False
+        raise ExtractionCancelledError("ffmpeg cancelled during startup.")
     try:
         try:
-            _, stderr = proc.communicate(timeout=timeout_sec)
+            _, stderr = _wait_process(
+                proc,
+                timeout_sec=timeout_sec,
+                cancel_event=cancel_event,
+                label="ffmpeg",
+            )
         except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
-            try:
-                proc.communicate(timeout=2.0)
-            except Exception:
-                pass
+            _reap_process(proc)
             diagnostics_logger.info("ffmpeg_failure sample=%s timeout_sec=%.3f", Path(out_path).stem, timeout_sec)
             return False
     finally:
         with _ACTIVE_PROCS_LOCK:
             _ACTIVE_PROCS.discard(proc)
     if cancel_event is not None and cancel_event.is_set():
-        return False
+        raise ExtractionCancelledError("ffmpeg cancelled during execution.")
     output = Path(out_path)
     if proc.returncode == 0 and output.is_file() and output.stat().st_size:
         return True

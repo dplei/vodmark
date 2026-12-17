@@ -291,20 +291,18 @@ def test_coarse_scan_consecutive_failure_circuit_breaker(
     monkeypatch.setattr("vodmark.sources.local.probe_duration", lambda p, timeout_sec=10.0: 3600)
     monkeypatch.setattr("vodmark.sources.local.extract_frame", always_fail)
 
-    res = analyze_local_video(
-        video,
-        config=PipelineConfig(
-            coarse_step_sec=60,  # 60 total frames if not broken
-            min_duration_sec=600,
-            max_workers=1,
-            total_timeout_sec=45.0,
-        ),
-        ocr_backend=_FakeClockOCR({}),
-    )
-    assert res.segments == []
+    with pytest.raises(ExtractionTimeoutError, match="extract_budget_exhausted"):
+        analyze_local_video(
+            video,
+            config=PipelineConfig(
+                coarse_step_sec=60,  # 60 total frames if not broken
+                min_duration_sec=600,
+                max_workers=1,
+                total_timeout_sec=45.0,
+            ),
+            ocr_backend=_FakeClockOCR({}),
+        )
     assert attempts == 5
-    assert res.partial_reasons == ["coarse_frame_failed", "coarse_circuit_breaker"]
-    assert res.attempted_samples == 5 and res.successful_samples == 0
 
 
 # ---------------------------------------------------------------------------

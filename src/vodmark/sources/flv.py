@@ -16,6 +16,7 @@ _WINDOW = 8 * 1024 * 1024
 _HEADER = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
 _MAX_BACKWARD_TAGS = 8
 _MAX_SPAN_SEC = 7 * 86400.0
+_MAX_TRACK_SKEW_MS = 60_000
 _MAX_DTS_BACKWARD_MS = 5000
 _TAG_HEADER_RE = re.compile(rb"[\x08\x09\x12].{7}\x00\x00\x00", re.DOTALL)
 _TAIL_SEARCH_SLICES = (256 * 1024, 1024 * 1024, _WINDOW)
@@ -42,6 +43,9 @@ class FLVTimingScan:
     file_size: int | None = None
     full_coverage: bool = True
     ref_bytes_per_ms: float | None = None
+    media_span_sec: float | None = None
+    media_first_ts_ms: int | None = None
+    media_last_ts_ms: int | None = None
 
 
 def _check_scan_control(
@@ -419,6 +423,37 @@ def scan_flv_timing(
             if r is not None
         ]
         ref_bytes_per_ms = max(rates) if rates else None
+
+        # Compute cross-track media bounds (earliest head DTS to latest tail DTS)
+        # across all media tracks passing clock-reset and monotonicity checks.
+        cross_first_candidates: list[int] = [first_ts]
+        cross_last_candidates: list[int] = [last_ts]
+        for other_track in (8, 9):
+            if other_track == track:
+                continue
+            other_head = [t for t in head_tags if t.is_media and t.tag_type == other_track]
+            other_tail = [t for t in tail_tags if t.is_media and t.tag_type == other_track]
+            if not other_head and not other_tail:
+                continue
+            if _has_clock_reset(head_tags, other_track) or _has_clock_reset(tail_tags, other_track):
+                continue
+            if other_head and other_tail and other_tail[-1].ts_ms < other_head[0].ts_ms:
+                continue
+            # Only widen by a bounded start/end offset (e.g. late video); a far
+            # secondary-track timestamp is a jump, not extra content.
+            if other_head and abs(other_head[0].ts_ms - first_ts) <= _MAX_TRACK_SKEW_MS:
+                cross_first_candidates.append(other_head[0].ts_ms)
+            if other_tail and abs(other_tail[-1].ts_ms - last_ts) <= _MAX_TRACK_SKEW_MS:
+                cross_last_candidates.append(other_tail[-1].ts_ms)
+
+        media_first_ts = min(cross_first_candidates)
+        media_last_ts = max(cross_last_candidates)
+        media_span_sec: float | None = None
+        if media_last_ts > media_first_ts:
+            candidate_span = (media_last_ts - media_first_ts) / 1000.0
+            if candidate_span <= _MAX_SPAN_SEC:
+                media_span_sec = candidate_span
+
         return FLVTimingScan(
             is_flv=True,
             span_sec=span_sec,
@@ -428,6 +463,9 @@ def scan_flv_timing(
             file_size=file_size,
             full_coverage=full_coverage,
             ref_bytes_per_ms=ref_bytes_per_ms,
+            media_span_sec=media_span_sec,
+            media_first_ts_ms=media_first_ts if media_span_sec is not None else None,
+            media_last_ts_ms=media_last_ts if media_span_sec is not None else None,
         )
 
     return FLVTimingScan(is_flv=True, anomaly="no_media_tags")
@@ -471,18 +509,30 @@ class SparseFLV:
     first_end: int
 
     @classmethod
-    def open(cls, path: Path, duration: int) -> SparseFLV | None:
-        if not duration or path.suffix.lower() != ".flv" or path.stat().st_size < _MIN_SIZE:
-            return None
+    def open_with_reason(cls, path: Path, duration: int) -> tuple[SparseFLV | None, str | None]:
+        if not duration or duration <= 0:
+            return None, "no_duration"
+        if path.suffix.lower() != ".flv":
+            return None, "not_flv"
+        size = path.stat().st_size
+        if size < _MIN_SIZE:
+            return None, "below_min_size"
         with path.open("rb") as stream:
             head = stream.read(_WINDOW)
         if not head.startswith(b"FLV"):
-            return None
+            return None, "invalid_header"
         config = next(_tags(head, 0), None)
+        if not config:
+            return None, "no_avc_header"
         first = next(_tags(head, 1), None)
-        if not config or not first or config[0] >= first[0]:
-            return None
-        return cls(path, path.stat().st_size, duration, config[2], first[1], first[0] + len(first[2]))
+        if not first or config[0] >= first[0]:
+            return None, "no_first_keyframe"
+        return cls(path, size, duration, config[2], first[1], first[0] + len(first[2])), None
+
+    @classmethod
+    def open(cls, path: Path, duration: int) -> SparseFLV | None:
+        reader, _ = cls.open_with_reason(path, duration)
+        return reader
 
     def next_keyframe(self, dest: Path) -> int | None:
         """Try one more bounded window after an undecodable opening keyframe."""

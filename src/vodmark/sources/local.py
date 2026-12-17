@@ -376,10 +376,13 @@ def _coarse_scan(
                     if hud:
                         frames[ts] = frame
                     observations.append(FrameObservation(ts, clock[0] if clock else None, hud))
-        except ExtractionTimeoutError:
+        except ExtractionTimeoutError as exc:
             _check_cancelled(cancel_event, "coarse_scan")
             if not observations:
-                raise
+                result.mark_partial(timeout_reason)
+                raise ExtractionTimeoutError(
+                    f"extract_budget_exhausted: {exc}"
+                ) from exc
             result.mark_partial(timeout_reason)
     return observations, frames
 
@@ -444,7 +447,9 @@ def analyze_local_video(
     reserve = min(8.0, cfg.total_timeout_sec * 0.2)
     scan_deadline = deadline - reserve if deadline is not None else None
     finish_deadline = deadline - reserve * 5 / 8 if deadline is not None else None
-    sparse = SparseFLV.open(path, duration)
+    sparse, sparse_fallback_reason = SparseFLV.open_with_reason(path, duration)
+    result.sparse_flv = sparse is not None
+    result.sparse_fallback_reason = sparse_fallback_reason
 
     with tempfile.TemporaryDirectory(prefix="vodmark_") as tmp:
         tmp_dir = Path(tmp)
@@ -456,7 +461,11 @@ def analyze_local_video(
         result.successful_samples = len(observations)
         observations.sort(key=lambda obs: obs.ts)
         _check_cancelled(cancel_event, "coarse_scan")
-        _check_deadline(deadline, "coarse_scan")
+        if result.successful_samples == 0 and result.partial:
+            reasons = ",".join(result.partial_reasons) or "unknown"
+            raise ExtractionTimeoutError(
+                f"extract_budget_exhausted: no successful coarse samples ({reasons})."
+            )
 
         # 3. Cluster clock observations (fallback to HUD heuristic if clock is occluded)
         segments: list[GameSegment] = cluster_clock_observations(
@@ -472,6 +481,12 @@ def analyze_local_video(
                 min_game_duration_sec=cfg.min_game_duration_sec,
                 video_duration_sec=duration,
             )
+
+        if deadline is not None and time.monotonic() >= deadline:
+            if segments:
+                result.mark_partial("coarse_scan_timeout")
+            else:
+                raise ExtractionTimeoutError("Extraction timed out during coarse_scan.")
 
         refine_start = time.monotonic()
         # 4. Binary search refinement for each match's end timestamp
@@ -510,7 +525,9 @@ def analyze_local_video(
             strips: list[Image.Image] = []
             for seg in segments:
                 _check_cancelled(cancel_event, "hud_extraction")
-                _check_deadline(deadline, "hud_extraction")
+                if deadline is not None and time.monotonic() >= deadline:
+                    result.mark_partial("hud_timeout")
+                    break
                 target_ts = _compute_hud_target_ts(seg, duration)
 
                 # Prefer reusing a coarse-scan frame already confirmed in-game within [start, end]
@@ -551,20 +568,35 @@ def analyze_local_video(
                 hud_strips_count = len(strips)
                 stacked = stack_hud_strips(strips)
                 if cfg.save_hud_path:
-                    out_p = Path(cfg.save_hud_path).expanduser().resolve()
-                    save_compact_hud_jpeg(stacked, out_p, max_bytes=cfg.max_hud_bytes)
                     _check_cancelled(cancel_event, "hud_save")
-                    _check_deadline(deadline, "hud_save")
-                    hud_path_out = str(out_p)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        result.mark_partial("hud_timeout")
+                        hud_strips_count = 0
+                        hud_strip_segment_indices = []
+                    else:
+                        out_p = Path(cfg.save_hud_path).expanduser().resolve()
+                        save_compact_hud_jpeg(stacked, out_p, max_bytes=cfg.max_hud_bytes)
+                        _check_cancelled(cancel_event, "hud_save")
+                        if deadline is not None and time.monotonic() >= deadline:
+                            result.mark_partial("hud_save_timeout")
+                        hud_path_out = str(out_p)
 
             timings["hud"] = time.monotonic() - hud_start
             if strips and cfg.enable_vlm:
-                vcfg = vlm_config or VLMConfig.from_env()
-                guesses, vlm_tokens = identify_lol_champions(stacked, len(strips), vcfg)
-                backfill_champions(segments, guesses, hud_strip_segment_indices)
+                _check_cancelled(cancel_event, "vlm")
+                if deadline is not None and time.monotonic() >= deadline:
+                    result.mark_partial("hud_timeout")
+                else:
+                    vcfg = vlm_config or VLMConfig.from_env()
+                    guesses, vlm_tokens = identify_lol_champions(stacked, len(strips), vcfg)
+                    backfill_champions(segments, guesses, hud_strip_segment_indices)
 
     _check_cancelled(cancel_event, "finalize")
-    _check_deadline(deadline, "finalize")
+    if deadline is not None and time.monotonic() >= deadline:
+        if segments:
+            result.mark_partial("finalize_timeout")
+        else:
+            raise ExtractionTimeoutError("Extraction timed out during finalize.")
     result.elapsed_sec = round(time.monotonic() - t0, 2)
     result.stage_timings = {k: round(v, 3) for k, v in timings.items()}
     result.vlm_tokens = vlm_tokens
