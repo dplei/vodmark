@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 
+from vodmark.center import load_center_config, run_center_server
 from vodmark.formatter import (
     format_bilibili_chapters,
     format_identify_bilibili,
@@ -224,6 +225,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Root directory restricting readable video_path values (required for /v2/extract).",
     )
+
+    # 5) Central resolution HTTP server
+    p_center = sub.add_parser(
+        "center",
+        help="Run the central HTTP resolution service (GET /health, POST /v1/identify, POST /v2/resolve).",
+    )
+    p_center.add_argument("--host", default=None, help="Bind host (default: 127.0.0.1).")
+    p_center.add_argument("--port", type=int, default=None, help="Bind port (default: 8091).")
+    p_center.add_argument("--index", default=None, help="Path to offline Data Dragon .npz icon index.")
+    p_center.add_argument("--data-dir", default=None, help="Path to writable SQLite data directory.")
+    p_center.add_argument("--config", default=None, help="Optional path to strict trusted JSON config file.")
+    p_center.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=None,
+        help="Maximum concurrent resolution requests (default: 4).",
+    )
     return parser
 
 
@@ -292,6 +310,20 @@ def _handle_serve(args: argparse.Namespace) -> int:
         max_concurrency=args.max_concurrency,
         allowed_dir=args.allowed_dir,
     )
+
+
+def _handle_center(args: argparse.Namespace) -> int:
+    logging.basicConfig()
+    logging.getLogger("vodmark.center").setLevel(logging.INFO)
+    cfg = load_center_config(
+        config_path=args.config,
+        host=args.host,
+        port=args.port,
+        index=args.index,
+        data_dir=args.data_dir,
+        max_concurrency=args.max_concurrency,
+    )
+    return run_center_server(cfg)
 
 
 def _handle_identify(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -374,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_identify(args, parser)
         if args.command == "serve":
             return _handle_serve(args)
+        if args.command == "center":
+            return _handle_center(args)
         return 1
     except ExtractionTimeoutError as exc:
         print(f"vodmark: error: {exc}", file=sys.stderr)
