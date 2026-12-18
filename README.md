@@ -1,19 +1,26 @@
 # vodmark
 
-**Fast, ultra-low-token VOD chapter & champion detector for gaming recordings** (starting with League of Legends).
+VodMark detects League of Legends match intervals and champions in recorded video. The same image runs a keyless extraction node or a private recognition center. No model is required for extraction or high-confidence icon matches.
 
-`vodmark` locates every match (`start`–`end`) in a long gaming recording with **0 AI tokens** in seconds, and optionally identifies the champion played in each match with **~400 tokens total per 1-hour video** by packing cropped HUD strips into a single image.
+**For Lubic v2** see [deployment, configuration and rollback](docs/deployment.md), [center JSON example](deploy/center.example.json), [v2 design](docs/v2-design.md) and [offline evaluation](docs/evaluation.md).
+
+| Role | Default endpoint | Input |
+| --- | --- | --- |
+| `vodmark serve` | `POST 127.0.0.1:8090/v2/extract` | Absolute video path inside the allowed root and profile `lol` |
+| `vodmark center` | `POST 127.0.0.1:8091/v2/resolve` | Part ID, profile, duration and extraction response |
+
+Both services expose `GET /health`. Keep them private. The center needs a verified offline index and an exclusive persistent data directory. VLM fallback defaults to off. The older CLI examples below use separate credentials.
 
 ## Core Design
 
 1. **0-Token Match Boundary Detection**
-   - **Local 1080p video (`local`)**: Adaptive keyframe sampling (initial interval 60–120s) + local ONNX OCR on the top-right game clock (`MM:SS`) → 1D clustering on `video_ts - game_clock` (exact start time with ~0s jitter) → binary search refinement for end time.
+   - **Local 1080p video (`local`)**: Adaptive keyframe sampling (initial interval 60–120s) + local ONNX OCR on the top-right game clock (`MM:SS`) → 1D clustering on `video_ts - game_clock` (estimated start time) → binary search refinement for end time.
    - **Bilibili videoshot sprites (`bvid`)**: Downloads only the ~5 MB sprite sheets (`480×270`, 1 frame / 6s) and segments matches via bottom HUD pixel heuristics without downloading the video.
 2. **Ultra-Low-Token Champion Recognition (Optional)**
    - Crops the bottom-center HUD (portrait + passive/Q/W/E/R skill icons, which stay consistent across skins and resist webcam overlays).
    - Stacks all detected matches into **one single JPEG** (< 100 KB) and calls any OpenAI-compatible VLM endpoint once.
 3. **Production-Safe Defaults**
-   - Skips short clips (`< 600s` by default, configurable via `--min-duration`).
+   - The CLI and v1 skip clips shorter than 600 seconds by default. V2 probes short clips for reliable continuation evidence.
    - All `ffmpeg` / `ffprobe` subprocesses run in isolated process groups (`start_new_session=True`), enforce `-nostdin` and `stdin=DEVNULL`, and kill the entire process group on timeout.
    - Global extraction timeout budget (`--timeout`, default `45s`) with consecutive-failure circuit breaking.
    - Limits ONNX Runtime threads and protects OCR calls with a lock for safe reuse in Sidecar mode.
@@ -54,7 +61,7 @@ The Sidecar response and local JSON include the following fields. The original i
 | `partial_reasons` | Unique reasons in first-occurrence order, empty if complete |
 | `stage_timings` | Seconds for `probe`, `coarse_scan`, `refinement` and `hud`. Within the scan, `frame_extraction` sums worker time and `ocr` includes image loading and HUD checks. These overlap and should not be added to the scan total. |
 
-Coarse reasons are `coarse_budget_exhausted` (no affordable next sample), `coarse_scan_timeout`, `coarse_ocr_timeout`, `coarse_frame_failed`, `coarse_duplicate_timestamp` and `coarse_circuit_breaker`. Later deadlines produce `refinement_timeout` or `hud_timeout`. Skipped videos have zero samples and no effective interval.
+Coarse reasons are `coarse_budget_exhausted` (no affordable next sample), `coarse_scan_timeout`, `coarse_ocr_timeout`, `coarse_frame_failed`, `coarse_duplicate_timestamp` and `coarse_circuit_breaker`. Later deadlines produce `refinement_timeout` or `hud_timeout`. V2 can report samples even for a skipped short clip.
 
 `vodmark serve` writes an `extract_summary` JSON record to stderr for each returned extraction, including queue and request times, segment and HUD counts, and diagnostics. Timeouts before a result log `extract_timeout`. Summaries omit file paths and image data. A failed FFmpeg call logs `ffmpeg_failure` with the timeout or exit status and a short error excerpt. A successful opening-frame retry logs `frame_recovered` with the actual timestamp.
 
@@ -112,9 +119,9 @@ uv run vodmark analyze BV1RaUFzcEsW --part 1 --format bilibili
 
 ## Architecture & Integration
 
-See [docs/design.md](docs/design.md) for the full architecture, `segments.json` schema, benchmark numbers, Lubic-Agent pre-delete gate protocol, and cloud/T630 deployment patterns.
+See [docs/design.md](docs/design.md) for the historical v1 architecture, `segments.json` schema, benchmark numbers, Lubic-Agent pre-delete gate protocol, and cloud/T630 deployment patterns.
 
-### Shared LoL recognition service
+### Legacy icon-only service (v1)
 
 Run one instance beside the controller. Agents keep using the existing extract
 endpoint. Build a pinned index from Riot Data Dragon once, then serve it offline.

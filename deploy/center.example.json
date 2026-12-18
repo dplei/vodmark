@@ -1,0 +1,17 @@
+{
+  "host": "127.0.0.1",
+  "port": 8091,
+  "index": "/index/lol.npz",
+  "data_dir": "/data",
+  "max_concurrency": 4,
+  "request_timeout_sec": 50,
+  "daily_quota": 500,
+  "timezone": "UTC+08:00",
+  "vlm": {
+    "enabled": false,
+    "base_url": "https://model.example.invalid/v1",
+    "model": "replace-me",
+    "timeout_sec": 30,
+    "max_tokens": 512
+  }
+}
