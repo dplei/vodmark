@@ -813,3 +813,82 @@ def test_cli_preserves_legacy_commands_and_protects_secrets_on_bad_startup(tmp_p
     combined = bad_res.stdout + bad_res.stderr
     assert "fake-secret-must-not-leak-on-error" not in combined
     assert "INLINE_SECRET_999" not in combined
+
+
+def test_node_to_center_roundtrip(tmp_path: Path):
+    """Pass unmodified node responses through the Lubic envelope on loopback."""
+    import shutil
+    from contextlib import ExitStack
+    from unittest.mock import Mock
+
+    from vodmark.server import VodmarkHTTPServer
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("requires ffmpeg and ffprobe")
+
+    def answer(handler, _raw):
+        game = dict(index=1, is_lol=True, champion_en="Jayce", champion_zh="杰斯")
+        content = json.dumps({"games": [game]})
+        _reply_vlm(handler, 200, {"choices": [{"message": {"content": content}}]})
+
+    with ExitStack() as stack:
+        upstream = stack.enter_context(_FakeVlmServer(answer))
+        client = CenterVlmClient(CenterVlmConfig(base_url=upstream.url, api_key="fake", model="mock"))
+        center, worker, url, index = _start_center(tmp_path, vlm_client=client)
+        stack.callback(_stop_center, center, worker)
+
+        # Two HUD runs separated by a blank interval. Only the first has QWER icons.
+        rec = tmp_path / "rec"
+        rec.mkdir()
+        frame = Image.new("RGB", (1600, 900))
+        frame.paste((20, 200, 30), (600, 830, 900, 850))
+        for i, tile in enumerate(index.icons[0]):
+            frame.paste(Image.fromarray(tile).resize((48, 48)), (718 + 60 * i, 777))
+        frame.save(rec / "hud.png")
+        video = rec / "part.mp4"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-loop", "1", "-framerate", "1",
+            "-i", str(rec / "hud.png"), "-t", "840", "-vf",
+            "drawbox=0:0:iw:ih:black:fill:enable='between(t,300,450)',"
+            "drawbox=710:770:240:58:black:fill:enable='gt(t,450)'",
+            "-c:v", "mpeg4", "-q:v", "2", str(video),
+        ], check=True, timeout=20)
+
+        ocr = Mock()
+        ocr.read_clock.return_value = None
+        node = stack.enter_context(VodmarkHTTPServer(("127.0.0.1", 0), allowed_dir=rec, ocr_backend=ocr))
+        thread = threading.Thread(target=node.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 3)
+        stack.callback(node.shutdown)
+        node_url = f"http://127.0.0.1:{node.server_port}"
+
+        for version, field in (("v2", "profile"), ("v1", "game")):
+            status, extraction = _http_post_json(
+                node_url, f"/{version}/extract", {"video_path": str(video), field: "lol"})
+            assert status == 200
+            segments = extraction["timeline" if version == "v2" else "segments"]
+            assert len(segments) == 2 and segments[0]["end_sec"] < segments[1]["start_sec"]
+            probe = dict(part_id=version, profile="lol", duration_sec=840, extraction=extraction)
+            assert len(json.dumps(probe).encode()) <= 768 * 1024
+            status, result = _http_post_json(url, "/v2/resolve", probe)
+            assert status == 200 and result["status"] == "completed", result
+            assert [s["title"] for s in result["timeline"]] == ["塞拉斯", "杰斯"]
+            for before, after in zip(segments, result["timeline"]):
+                for key in ("start_sec", "end_sec", "continues_from_prev_part", "continues_to_next_part"):
+                    assert before[key] == after[key]
+            assert _http_post_json(url, "/v2/resolve", probe) == (status, result)
+            assert len(upstream.calls) == (1 if version == "v2" else 2)
+            # The model must receive just the second row, without the first row's icons.
+            parts = json.loads(upstream.calls[-1]["body"])["messages"][0]["content"]
+            jpeg = base64.b64decode(parts[1]["image_url"]["url"].split(",", 1)[1])
+            with Image.open(io.BytesIO(jpeg)) as missed:
+                assert missed.size == (672, 171)
+                assert missed.crop((270, 48, 498, 96)).convert("L").getextrema()[1] < 30
+
+        # Send the old node's actual JPEG to the legacy icon-only endpoint.
+        req = urllib.request.Request(f"{url}/v1/identify", base64.b64decode(extraction["hud_jpeg_base64"]),
+                                     headers={"X-Hud-Rows": "2", "Content-Type": "image/jpeg"})
+        with urllib.request.urlopen(req, timeout=5) as response:
+            assert json.load(response)["remaining"] == [2]
+        assert len(upstream.calls) == center.store.daily_usage()["requests"] == 2
